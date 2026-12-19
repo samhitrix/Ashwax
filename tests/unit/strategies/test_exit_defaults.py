@@ -98,3 +98,21 @@ def test_reseed_after_breakeven_keeps_original_risk() -> None:
     st = t._state
     assert round(st.initial_risk, 2) == 76.92
     assert st.sl == 1905.5 and st.be_moved is True and st.partial_booked is False
+
+
+def test_reseed_gap_trim_partial_keeps_profit_partial_armed() -> None:
+    """A gap-risk trim books partial P&L but is not the profit partial: after a restart
+    the 1.5R partial must still be armed (only profit_partial_done disarms it)."""
+    from src.orchestrator import _tracker_from_db_row
+
+    gap_trimmed = {"initial_sl": 90.0, "partial_pnl_booked": 250.0, "profit_partial_done": False}
+    t = _tracker_from_db_row(
+        SmartExitTracker, _spec(), gap_trimmed, 100.0, 90.0, 130.0, Direction.LONG
+    )
+    assert t._state.partial_booked is False
+
+    profit_taken = {"initial_sl": 90.0, "partial_pnl_booked": 250.0, "profit_partial_done": True}
+    t = _tracker_from_db_row(
+        SmartExitTracker, _spec(), profit_taken, 100.0, 90.0, 130.0, Direction.LONG
+    )
+    assert t._state.partial_booked is True

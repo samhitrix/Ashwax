@@ -1,13 +1,11 @@
 """
 Flattrade (Pi API v2) session manager — accepts a stored daily token.
 
-Login is MANUAL-ASSISTED by design (findings A2, C-1..C-3; Flattrade terms
-2(a)/2(e)): a human logs in at https://auth.flattrade.in/?app_key=<API_KEY> in
-a browser, the redirect carries a one-time `code` / `request_code`, and
-`python -m src.brokers.flattrade_auth` exchanges it for the session token.
-Nothing in this package scripts the browser login, and login()/refresh_token()
-never try to: there is no documented refresh grant, and tokens are cleared
-daily between 5 and 6 AM IST.
+The browser login at https://auth.flattrade.in/?app_key=<API_KEY> redirects with
+a one-time `code` / `request_code`, exchanged here for the session token. Driving
+that page (by TOTP, or by hand) lives in src/brokers/flattrade_auth.py;
+login()/refresh_token() here never do it. There is no documented refresh grant,
+and tokens are cleared daily between 5 and 6 AM IST.
 
 Token exchange (findings A2 step 4/5):
   POST https://authapi.flattrade.in/trade/apitoken
@@ -16,7 +14,7 @@ Token exchange (findings A2 step 4/5):
 The exchange is only honoured from the API key's registered static IP.
 
 Credentials: FLATTRADE_API_KEY / FLATTRADE_USER_ID in .env, the API secret in
-the OS keyring (see flattrade_auth.py), the token in FLATTRADE_ACCESS_TOKEN.
+machine-wide storage (see flattrade_auth.py), the token in FLATTRADE_ACCESS_TOKEN.
 The token and secret are never logged.
 """
 

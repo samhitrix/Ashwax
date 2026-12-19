@@ -651,10 +651,49 @@ class AngelOneAdapter(BrokerInterface):
         return str(order_id)
 
     async def modify_order(self, order_id: str, params: dict[str, Any]) -> str:
+        """Modify price / trigger_price / quantity / order_type (LIMIT or SL) / validity -- the same
+        vocabulary as the Kite, Flattrade and Kotak adapters. SmartAPI modifyOrder wants the full
+        order (ordertype, producttype, duration, price, quantity, symbol, token, exchange), so the
+        unchanged fields come from today's order book row."""
+        unknown = set(params) - {"price", "trigger_price", "quantity", "order_type", "validity"}
+        if unknown:
+            raise ValueError(f"Angel One modify_order: unsupported params {sorted(unknown)}")
+        await self._limiter.acquire("general")
+        book: dict[str, Any] = await asyncio.to_thread(self._sc.orderBook)
+        row = next((r for r in book.get("data") or [] if str(r.get("orderid")) == order_id), None)
+        if row is None:
+            raise KeyError(f"Order {order_id!r} not found in today's order book")
         await self._limiter.acquire("order")
         _log.debug("angel_modify_order_received order_id=%s params=%s", order_id, params)
-        angel_params = {"variety": self._current_variety(strict=False), "orderid": order_id}
-        angel_params.update(params)
+        angel_params: dict[str, Any] = {
+            "variety": row.get("variety") or self._current_variety(strict=False),
+            "orderid": order_id,
+            "ordertype": row.get("ordertype"),
+            "producttype": row.get("producttype"),
+            "duration": row.get("duration") or "DAY",
+            "price": str(row.get("price") or "0"),
+            "quantity": str(row.get("quantity")),
+            "tradingsymbol": row.get("tradingsymbol"),
+            "symboltoken": row.get("symboltoken"),
+            "exchange": row.get("exchange"),
+        }
+        if row.get("triggerprice") not in (None, "", 0, "0"):
+            angel_params["triggerprice"] = str(row.get("triggerprice"))
+        if "order_type" in params:
+            mapped = _ORDER_TYPE_MAP.get(str(params["order_type"]).upper())
+            if mapped is None or params["order_type"].upper() not in ("LIMIT", "SL"):
+                raise ValueError(
+                    f"Angel One modify_order: order_type {params['order_type']!r} (LIMIT or SL)"
+                )
+            angel_params["ordertype"] = mapped[0]
+        if params.get("price") is not None:
+            angel_params["price"] = str(_round_to_tick(float(params["price"])))
+        if params.get("trigger_price") is not None:
+            angel_params["triggerprice"] = str(_round_to_tick(float(params["trigger_price"])))
+        if params.get("quantity") is not None:
+            angel_params["quantity"] = str(int(params["quantity"]))
+        if params.get("validity"):
+            angel_params["duration"] = str(params["validity"]).upper()
         result: dict[str, Any] = await asyncio.to_thread(self._sc.modifyOrder, angel_params)
         new_id = str(result.get("data", {}).get("orderid", order_id))
         _log.debug("angel_modify_order_found order_id=%s result_order_id=%s", order_id, new_id)

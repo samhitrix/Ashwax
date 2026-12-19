@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -58,7 +59,15 @@ _ABSOLUTE_FLOOR_PCT: float = _absolute_floor_pct()
 # options_settings.json options_trading.{options_expiry_day,options_intraday_short_premium,
 # options_intraday_short_premium2}.registry_name exactly.
 _HOSTED_OPTIONS_STRATEGIES: frozenset[str] = frozenset(
-    {"options_expiry_day", "options_intraday_short_premium", "options_intraday_short_premium2"}
+    {
+        "options_expiry_day",
+        "options_intraday_short_premium",
+        "options_intraday_short_premium2",
+        "options_intraday_sensex_straddle",
+        "options_intraday_nifty_straddle",
+        "nifty_weekly_iron_condor",
+        "options_trend_call_buyer",
+    }
 )
 # options_intraday_short_premium runs EVERY trading day regardless of how many positions are open or how many
 # trades were taken: exempt from the open-position count, the
@@ -66,8 +75,40 @@ _HOSTED_OPTIONS_STRATEGIES: frozenset[str] = frozenset(
 # faces every other gate (daily-loss caps, circuit breakers, regime, news, G9 when required...).
 # Must match options_settings.json options_trading.options_intraday_short_premium{,2}.registry_name.
 _UNCAPPED_OPTIONS_STRATEGIES: frozenset[str] = frozenset(
-    {"options_intraday_short_premium", "options_intraday_short_premium2"}
+    {
+        "options_intraday_short_premium",
+        "options_intraday_short_premium2",
+        "options_intraday_sensex_straddle",
+        "options_intraday_nifty_straddle",
+        "options_trend_call_buyer",  # paper option buying, intraday, one call per index at a time
+    }
 )
+
+
+# Operator rule earlier: the same-day options strategies are never REFUSED by a budget gate, and the gates
+# still keep the risk. Size/count caps fit the trade's own planned risk (G7 uncapped, G8 cap floored at the
+# trade's risk_rupees). Loss-triggered gates (25% floor, options daily loss, per-broker block, loss streak,
+# losing weeks, drawdown staircase) cut the trade to the operator's 2-lot minimum instead of blocking it.
+# Market gates (VIX, spread, correlation), hours, switches and G9 are unchanged.
+_SAME_DAY_OPTIONS_STRATEGIES: frozenset[str] = _UNCAPPED_OPTIONS_STRATEGIES | {"options_expiry_day"}
+_SAME_DAY_MIN_LOTS = 2  # = seller_desk.MIN_LOTS (operator rule: options >= 2 lots)
+
+
+def is_same_day_option(signal: CRMSignal) -> bool:
+    return segment_of(signal) == "options" and signal.strategy_name in _SAME_DAY_OPTIONS_STRATEGIES
+
+
+def _shrink_or_block(gate: str, signal: CRMSignal, qty: int, reason: str) -> GateResult:
+    """A loss-triggered gate's verdict: BLOCK, except a same-day option is cut to the 2-lot minimum."""
+    if not is_same_day_option(signal):
+        return GateResult(gate, GateDecision.BLOCK, reason)
+    to = min(qty, _SAME_DAY_MIN_LOTS)
+    return GateResult(
+        gate,
+        GateDecision.MODIFY,
+        f"{reason} -> same-day option cut to {to} lots",
+        modified_quantity=to,
+    )
 
 
 _INTRADAY_TIMEFRAMES = frozenset({"5MIN", "15MIN", "5M", "15M"})
@@ -191,6 +232,15 @@ class CRMContext:
     # Open (stop-to-fill) risk per mode, so paper positions never consume a live
     # trade's portfolio-risk budget (G7 open-risk cap).
     mode_open_risk_rupees: dict[str, float] = field(default_factory=dict)
+    # config/capital.json intraday.paper_own_book_strategies: strategy -> per-trade rupee
+    # loss cap. PAPER intraday signals of these strategies use their own book (see
+    # paper_own_book_cap); every other signal, and every live signal, is unaffected.
+    paper_own_book_loss_cap: dict[str, float] = field(default_factory=dict)
+    # capital.json swing.paper_own_book_strategies: strategy -> max open positions (its own
+    # slots), and the paper positions it holds now. Names here are also in
+    # paper_own_book_loss_cap.
+    swing_own_book_slots: dict[str, int] = field(default_factory=dict)
+    swing_own_book_open: dict[str, int] = field(default_factory=dict)
 
     # Per-engine daily budgets (operator.json hard_limits.intraday / .swing).
     # 0 == not configured → the per-engine check is skipped (global backstop applies).
@@ -360,9 +410,10 @@ class CRMContext:
     # the portfolio cap so swing's multi-day book is never squeezed by it.
     max_intraday_open_risk_pct: float = 0.0
     open_risk_rupees: float = 0.0
-    # Sector exposure cap (spec §6.4) — reuses orchestrator._SYMBOL_TO_SECTOR.
+    # Sector exposure cap (spec §6.4), SWING only, per mode: "<paper|live>:swing:<industry>"
+    # -> deployed rupees (orchestrator._add_swing_sector_exposure; industry = NSE Nifty 500).
     max_sector_exposure_pct: float = 0.0  # % of total_capital
-    sector_open_exposure_rupees: dict[str, float] = field(default_factory=dict)
+    mode_sector_exposure_rupees: dict[str, float] = field(default_factory=dict)
 
     # Agent permissions (operator.json agent_permissions)
     can_trade_equity: bool = True
@@ -378,7 +429,9 @@ class CRMContext:
     llm_bypass: bool = False  # LLM hurting alpha — set by sanity watchdog
     quality_raise: float = 0.0  # cost erosion override: 5=HIGH, 10=CRITICAL
     capital_critical: bool = False  # CRITICAL capital drift — halt new trades
-    halt_trading_weeks: bool = False  # consecutive negative weeks >= halt_after_negative_weeks
+    halt_trading_weeks: bool = (
+        False  # risk.json live_loss_halt tripped; G2 refuses LIVE entries only
+    )
     # Non-empty = the last counter/open-risk refresh failed, so the caps below would be
     # judged on 0 or stale figures. Blocks new entries until the next good refresh.
     risk_inputs_unverified: str = ""
@@ -543,7 +596,14 @@ def registry_name_of(signal: CRMSignal) -> str:
 
 
 _SAME_DAY_OPTION_STRATEGIES = frozenset(
-    {"options_intraday_short_premium", "options_intraday_short_premium2", "options_expiry_day"}
+    {
+        "options_intraday_short_premium",
+        "options_intraday_short_premium2",
+        "options_intraday_sensex_straddle",
+        "options_intraday_nifty_straddle",
+        "options_expiry_day",
+        "options_trend_call_buyer",
+    }
 )
 
 
@@ -555,6 +615,55 @@ def segment_of(signal: CRMSignal) -> str:
     asset_class and engine already carry this.
     """
     return "options" if signal.asset_class == "options" else signal.engine
+
+
+def daily_trade_cap_reason(signal: CRMSignal, ctx: CRMContext) -> str | None:
+    """Why G7 refuses this signal on its per-engine or per-strategy daily trade cap, else None.
+    Public so a caller can skip work (the G9 LLM review) on a trade G7 will refuse anyway."""
+    engine = segment_of(signal)
+    _mode = mode_of(signal, ctx)
+    ctx = broker_view(ctx, _mode)  # the same counters evaluate() reads
+    if engine == "intraday":
+        eng_cap = ctx.max_intraday_trades_per_day
+        eng_count = ctx.mode_engine_trades_today.get(f"{_mode}:intraday", ctx.intraday_trades_today)
+        strat_default = ctx.max_intraday_per_strategy
+        strat_overrides = ctx.intraday_per_strategy_overrides
+    elif engine == "options":
+        eng_cap = 0
+        eng_count = 0
+        strat_default = 0
+        strat_overrides = {}
+    else:
+        eng_cap = ctx.max_swing_trades_per_day
+        eng_count = ctx.mode_engine_trades_today.get(f"{_mode}:swing", ctx.swing_trades_today)
+        strat_default = ctx.max_swing_per_strategy
+        strat_overrides = ctx.swing_per_strategy_overrides
+    if eng_cap > 0 and eng_count >= eng_cap:
+        return f"{engine} ({_mode}) trades today {eng_count} >= cap {eng_cap}"
+    strat_cap = int(strat_overrides.get(signal.strategy_name, strat_default))
+    if strat_cap > 0:
+        strat_count = int(ctx.per_strategy_trades_today.get(signal.strategy_name, 0))
+        if strat_count >= strat_cap:
+            return f"{signal.strategy_name} ({engine}) trades {strat_count} >= cap {strat_cap}"
+    return None
+
+
+def paper_own_book_cap(signal: CRMSignal, ctx: CRMContext) -> float:
+    """Per-trade rupee cap when `signal` is a PAPER trade of an own-book strategy
+    (capital.json intraday/swing.paper_own_book_strategies), else 0.0. Such a trade is
+    bounded by its own notional and stop instead of its segment's shared pool -- never for
+    a live signal."""
+    seg = segment_of(signal)
+    if seg not in ("intraday", "swing") or mode_of(signal, ctx) != "paper":
+        return 0.0
+    if seg == "swing" and signal.strategy_name not in ctx.swing_own_book_slots:
+        return 0.0
+    return float(ctx.paper_own_book_loss_cap.get(signal.strategy_name, 0.0))
+
+
+def swing_own_book(signal: CRMSignal, ctx: CRMContext) -> bool:
+    """A PAPER swing signal of a capital.json swing.paper_own_book_strategies strategy."""
+    return segment_of(signal) == "swing" and paper_own_book_cap(signal, ctx) > 0
 
 
 def mode_of(signal: CRMSignal, ctx: CRMContext) -> str:
@@ -594,6 +703,19 @@ _MODE_DICTS = (
     "mode_engine_trades_today",
 )
 _ENGINES = ("intraday", "swing", "options")
+
+
+def _options_structure_cap(strategy_name: str, ctx: CRMContext) -> float:
+    """G8 per-trade cap for an options signal: capital.json max_structure_loss_per_strategy_overrides
+    for this strategy (as % of ctx.current_equity, so a per-broker view uses its own equity), else the
+    segment default already in ctx."""
+    from src.risk.budget import get_budget  # noqa: PLC0415
+
+    opts = get_budget().options
+    overrides = dict(opts.max_structure_loss_per_strategy_overrides_pct)
+    if strategy_name in overrides and ctx.current_equity > 0:
+        return ctx.current_equity * overrides[strategy_name] / 100.0
+    return ctx.max_options_structure_loss_per_trade
 
 
 def per_key_rupee_caps(budget: Any, equity: float) -> dict[str, float]:
@@ -709,6 +831,16 @@ def swing_risk_cap(risk_pct: float | None, ctx: CRMContext) -> float:
     if ctx.max_swing_loss_per_trade > 0:
         return ctx.max_swing_loss_per_trade
     return effective_risk_cap(risk_pct, ctx)
+
+
+# Set by the orchestrator: returns why no new entry may be taken ("" = none). Module-level so it
+# covers every CentralRiskManager, whichever engine built it.
+_system_halt: Callable[[], str] | None = None
+
+
+def set_system_halt(reason: Callable[[], str] | None) -> None:
+    global _system_halt  # noqa: PLW0603
+    _system_halt = reason
 
 
 class CentralRiskManager:
@@ -842,6 +974,10 @@ class CentralRiskManager:
             return GateResult(
                 "G0", GateDecision.BLOCK, "Equity trading not permitted (can_trade_equity=False)"
             )
+        # Last, so a cut-to-2-lots never skips the switches and permissions above.
+        if _system_halt is not None and (why := _system_halt()):
+            # Same rule as the G1 floor: a same-day option is cut to 2 lots, never blocked.
+            return _shrink_or_block("G0", signal, qty, why)
         return GateResult("G0", GateDecision.PASS)
 
     def _g1_hard_caps(self, signal: CRMSignal, ctx: CRMContext, qty: int) -> GateResult:
@@ -850,14 +986,15 @@ class CentralRiskManager:
             if _bmode.startswith("live:"):
                 _block = _broker_entry_block(_bmode, ctx)
                 if _block is not None:
-                    return GateResult("G1", GateDecision.BLOCK, _block)
+                    return _shrink_or_block("G1", signal, qty, _block)
         # 25% ABSOLUTE FLOOR — hardcoded
         if ctx.total_capital > 0:
             equity_pct = ctx.current_equity / ctx.total_capital
             if equity_pct < _ABSOLUTE_FLOOR_PCT:
-                return GateResult(
+                return _shrink_or_block(
                     "G1",
-                    GateDecision.BLOCK,
+                    signal,
+                    qty,
                     f"25% absolute floor breached: equity={ctx.current_equity:.0f} "
                     f"({equity_pct:.1%} of {ctx.total_capital:.0f})",
                 )
@@ -874,9 +1011,10 @@ class CentralRiskManager:
                 ctx.max_options_daily_loss > 0
                 and ctx.options_daily_loss_so_far >= ctx.max_options_daily_loss
             ):
-                return GateResult(
+                return _shrink_or_block(
                     "G1",
-                    GateDecision.BLOCK,
+                    signal,
+                    qty,
                     f"Daily options loss cap: {ctx.options_daily_loss_so_far:.0f} >= "
                     f"{ctx.max_options_daily_loss:.0f}",
                 )
@@ -891,7 +1029,11 @@ class CentralRiskManager:
             # previously the shared max_daily_loss pot below, mixed with swing's P&L.
             _mode = mode_of(signal, ctx)
             _i_loss = ctx.mode_intraday_daily_loss_so_far.get(_mode, 0.0)
-            if ctx.max_intraday_daily_loss > 0 and _i_loss >= ctx.max_intraday_daily_loss:
+            if (
+                ctx.max_intraday_daily_loss > 0
+                and _i_loss >= ctx.max_intraday_daily_loss
+                and not paper_own_book_cap(signal, ctx)  # own book: bounded by its own stops
+            ):
                 return GateResult(
                     "G1",
                     GateDecision.BLOCK,
@@ -923,7 +1065,9 @@ class CentralRiskManager:
 
         # 1e-9 absorbs float noise only: a stop clamped to exactly the cap computes
         # |entry-sl|/entry as e.g. 0.08000000000000004 (far below one tick).
-        if signal.stop_loss_pct > ctx.max_stop_loss_pct + 1e-9:
+        # A paper swing own book (capital.json) is bounded by its notional and
+        # max_loss_per_trade instead: its stop is a far band (hypothesis AC).
+        if signal.stop_loss_pct > ctx.max_stop_loss_pct + 1e-9 and not swing_own_book(signal, ctx):
             return GateResult(
                 "G1",
                 GateDecision.BLOCK,
@@ -958,13 +1102,14 @@ class CentralRiskManager:
         _consec_losses = ctx.mode_consecutive_losses.get(_mode, ctx.consecutive_losses)
         result = _circuit_breaker.evaluate(_consec_losses, ctx.max_consecutive_losses)
         if result.tripped:
-            return GateResult("G2", GateDecision.BLOCK, result.reason)
+            return _shrink_or_block("G2", signal, qty, result.reason)
 
-        if ctx.halt_trading_weeks:
-            return GateResult(
+        if ctx.halt_trading_weeks and _mode != "paper":
+            return _shrink_or_block(
                 "G2",
-                GateDecision.BLOCK,
-                "Trading halted: consecutive negative weeks exceeded limit",
+                signal,
+                qty,
+                "Live trading halted: rolling live loss hit risk.json live_loss_halt",
             )
 
         # Equity inputs only (equity open risk + paper_trades/trades counters); options
@@ -1025,26 +1170,31 @@ class CentralRiskManager:
         # Drawdown staircase (risk.json drawdown_staircase)
         dd = ctx.drawdown_pct
         if dd >= ctx.tier_4_pct:
-            return GateResult(
+            return _shrink_or_block(
                 "G2",
-                GateDecision.BLOCK,
+                signal,
+                qty,
                 f"Drawdown {dd:.1f}% >= tier4 {ctx.tier_4_pct:.0f}% → {ctx.tier_4_action}",
             )
         if dd >= ctx.tier_3_pct:
-            return GateResult(
+            return _shrink_or_block(
                 "G2",
-                GateDecision.BLOCK,
+                signal,
+                qty,
                 f"Drawdown {dd:.1f}% >= tier3 {ctx.tier_3_pct:.0f}% → {ctx.tier_3_action}",
             )
         if dd >= ctx.tier_2_pct:
             # tier2: only trade in allowed regimes at reduced size
             if signal.regime not in ctx.tier_2_regimes:
-                return GateResult(
+                return _shrink_or_block(
                     "G2",
-                    GateDecision.BLOCK,
+                    signal,
+                    qty,
                     f"Drawdown {dd:.1f}% tier2: regime {signal.regime!r} not in {ctx.tier_2_regimes}",
                 )
             reduced = max(1, int(qty * ctx.tier_2_size_mult))
+            if is_same_day_option(signal):
+                reduced = max(reduced, min(qty, _SAME_DAY_MIN_LOTS))
             return GateResult(
                 "G2",
                 GateDecision.MODIFY,
@@ -1053,6 +1203,8 @@ class CentralRiskManager:
             )
         if dd >= ctx.tier_1_pct:
             reduced = max(1, int(qty * ctx.tier_1_size_mult))
+            if is_same_day_option(signal):
+                reduced = max(reduced, min(qty, _SAME_DAY_MIN_LOTS))
             return GateResult(
                 "G2",
                 GateDecision.MODIFY,
@@ -1176,8 +1328,9 @@ class CentralRiskManager:
         # Backtest is informational only — a periodic off-market backtest failing
         # never blocks a live signal (it's a confidence signal, not a gate). A
         # valid signal still proceeds to G9 (LLM confirmation); size is reduced
-        # as a caution instead of rejecting outright.
-        if not signal.meta.get("backtest_passed", True):
+        # as a caution instead of rejecting outright. A paper own book is exempt: its slice
+        # is already small and fixed, and half size would distort the forward test.
+        if not signal.meta.get("backtest_passed", True) and not paper_own_book_cap(signal, ctx):
             new_qty = max(1, int(qty * ctx.backtest_override_size_mult))
             return GateResult(
                 "G6",
@@ -1241,6 +1394,18 @@ class CentralRiskManager:
         # positions from its own structures alone, repeatedly blocking the condor before
         # it ever got a chance. No open-position-count check applies to them at all.
         _hosted = engine == "options" and signal.strategy_name in _HOSTED_OPTIONS_STRATEGIES
+        if swing_own_book(signal, ctx):
+            # Its own slots only: never the swing open/daily caps or the shared swing
+            # risk pool (its positions are left out of those counts too).
+            _slots = int(ctx.swing_own_book_slots.get(signal.strategy_name, 0))
+            _held = int(ctx.swing_own_book_open.get(signal.strategy_name, 0))
+            if _held >= _slots:
+                return GateResult(
+                    "G7",
+                    GateDecision.BLOCK,
+                    f"{signal.strategy_name} own book full: {_held} >= {_slots} slots",
+                )
+            return GateResult("G7", GateDecision.PASS, "[own book] own slots and notional")
         if not _hosted:
             if engine == "intraday":
                 eng_open_cap = ctx.max_intraday_open_positions
@@ -1281,39 +1446,10 @@ class CentralRiskManager:
         # too. Skipping straight to the global backstop (max_new_trades_per_day,
         # checked unconditionally further down) is more correct than sharing a
         # budget that has nothing to do with options risk.
-        if engine == "intraday":
-            eng_cap = ctx.max_intraday_trades_per_day
-            eng_count = ctx.mode_engine_trades_today.get(
-                f"{_mode}:intraday", ctx.intraday_trades_today
-            )
-            strat_default = ctx.max_intraday_per_strategy
-            strat_overrides = ctx.intraday_per_strategy_overrides
-        elif engine == "options":
-            eng_cap = 0
-            eng_count = 0
-            strat_default = 0
-            strat_overrides = {}
-        else:
-            eng_cap = ctx.max_swing_trades_per_day
-            eng_count = ctx.mode_engine_trades_today.get(f"{_mode}:swing", ctx.swing_trades_today)
-            strat_default = ctx.max_swing_per_strategy
-            strat_overrides = ctx.swing_per_strategy_overrides
-        if eng_cap > 0 and eng_count >= eng_cap:
-            return GateResult(
-                "G7",
-                GateDecision.BLOCK,
-                f"{engine} ({_mode}) trades today {eng_count} >= cap {eng_cap}",
-            )
-        strat_cap = int(strat_overrides.get(signal.strategy_name, strat_default))
-        if strat_cap > 0:
-            strat_count = int(ctx.per_strategy_trades_today.get(signal.strategy_name, 0))
-            if strat_count >= strat_cap:
-                return GateResult(
-                    "G7",
-                    GateDecision.BLOCK,
-                    f"{signal.strategy_name} ({engine}) trades {strat_count} >= cap {strat_cap}",
-                )
-        _uncapped = engine == "options" and signal.strategy_name in _UNCAPPED_OPTIONS_STRATEGIES
+        cap_reason = daily_trade_cap_reason(signal, ctx)
+        if cap_reason:
+            return GateResult("G7", GateDecision.BLOCK, cap_reason)
+        _uncapped = engine == "options" and signal.strategy_name in _SAME_DAY_OPTIONS_STRATEGIES
         if _uncapped:
             return GateResult(
                 "G7", GateDecision.PASS, "[uncapped] options_intraday_short_premium runs daily"
@@ -1325,33 +1461,36 @@ class CentralRiskManager:
                 GateDecision.BLOCK,
                 f"New trades today ({_mode}) {_new_trades} >= max {ctx.max_new_trades_per_day}",
             )
+        # Room caps (deployed capital, open risk, sector): the trade is SHRUNK to what still fits and
+        # refused only when not one unit fits (operator decision).
+        # signal.risk_rupees is the TOTAL rupee risk of intended_quantity; an earlier gate may already
+        # have cut qty, so every cap is measured per unit. Each entry: (label, in use, cap, per unit).
+        room: list[tuple[str, float, float, float]] = []
+        unit_risk = max(0.0, signal.risk_rupees) / (signal.intended_quantity or qty or 1)
         # operator.json capital.max_total_exposure_rupees — portfolio deployed-capital cap.
-        if ctx.max_total_exposure_rupees > 0 and signal.entry_price > 0:
-            new_value = signal.entry_price * qty
-            projected = ctx.open_exposure_rupees + new_value
-            if projected > ctx.max_total_exposure_rupees:
-                return GateResult(
-                    "G7",
-                    GateDecision.BLOCK,
-                    f"Exposure ₹{projected:.0f} > cap ₹{ctx.max_total_exposure_rupees:.0f} "
-                    f"(open ₹{ctx.open_exposure_rupees:.0f} + new ₹{new_value:.0f})",
+        _own_book = bool(paper_own_book_cap(signal, ctx))  # own notional/stop bound instead
+        if ctx.max_total_exposure_rupees > 0 and signal.entry_price > 0 and not _own_book:
+            room.append(
+                (
+                    "Exposure",
+                    ctx.open_exposure_rupees,
+                    ctx.max_total_exposure_rupees,
+                    signal.entry_price,
                 )
+            )
 
         # Portfolio-level open-risk cap (spec §6.3): sum of open positions' own
         # (entry - current_sl) risk, plus this trade's, vs a % of total capital.
-        # signal.risk_rupees is the trade's TOTAL rupee risk (per-share risk x qty).
-        if ctx.max_portfolio_risk_pct > 0 and signal.risk_rupees > 0:
-            risk_cap = ctx.total_capital * ctx.max_portfolio_risk_pct / 100
-            _open_risk = ctx.mode_open_risk_rupees.get(_mode, ctx.open_risk_rupees)
-            projected_risk = _open_risk + signal.risk_rupees
-            if projected_risk > risk_cap:
-                return GateResult(
-                    "G7",
-                    GateDecision.BLOCK,
-                    f"Portfolio open risk ({_mode}) ₹{projected_risk:.0f} > cap ₹{risk_cap:.0f} "
-                    f"(open ₹{_open_risk:.0f} + new ₹{signal.risk_rupees:.0f})",
+        if ctx.max_portfolio_risk_pct > 0 and unit_risk > 0:
+            room.append(
+                (
+                    f"Portfolio open risk ({_mode})",
+                    ctx.mode_open_risk_rupees.get(_mode, ctx.open_risk_rupees),
+                    ctx.total_capital * ctx.max_portfolio_risk_pct / 100,
+                    unit_risk,
                 )
-        if engine == "intraday" and signal.risk_rupees > 0:
+            )
+        if engine == "intraday" and unit_risk > 0 and not _own_book:
             # config/capital.json intraday.max_share_of_shared_risk (rupees at current
             # equity) takes priority when set; the older pct-of-total_capital figure
             # stays as a fallback for anyone not yet on the new config.
@@ -1362,41 +1501,52 @@ class CentralRiskManager:
             )
             if i_cap > 0:
                 i_open = ctx.mode_open_risk_rupees.get(f"{_mode}:intraday", 0.0)
-                if i_open + signal.risk_rupees > i_cap:
-                    return GateResult(
-                        "G7",
-                        GateDecision.BLOCK,
-                        f"Intraday open risk ({_mode}) ₹{i_open + signal.risk_rupees:.0f} > cap "
-                        f"₹{i_cap:.0f} (open ₹{i_open:.0f} + new ₹{signal.risk_rupees:.0f})",
-                    )
-        if ctx.max_swing_shared_risk > 0 and engine == "swing" and signal.risk_rupees > 0:
-            # New earlier: swing had NO open-risk ceiling at all before this --
+                room.append((f"Intraday open risk ({_mode})", i_open, i_cap, unit_risk))
+        if ctx.max_swing_shared_risk > 0 and engine == "swing" and unit_risk > 0:
+            # New: swing had NO open-risk ceiling at all before this --
             # config/capital.json swing.max_share_of_shared_risk.
             s_open = ctx.mode_open_risk_rupees.get(f"{_mode}:swing", 0.0)
-            if s_open + signal.risk_rupees > ctx.max_swing_shared_risk:
-                return GateResult(
-                    "G7",
-                    GateDecision.BLOCK,
-                    f"Swing open risk ({_mode}) ₹{s_open + signal.risk_rupees:.0f} > cap "
-                    f"₹{ctx.max_swing_shared_risk:.0f} (open ₹{s_open:.0f} + new "
-                    f"₹{signal.risk_rupees:.0f})",
-                )
+            room.append(
+                (f"Swing open risk ({_mode})", s_open, ctx.max_swing_shared_risk, unit_risk)
+            )
 
-        # Sector exposure cap (spec §6.4): this symbol's sector's deployed
-        # capital, including this trade, vs a % of total capital.
-        if ctx.max_sector_exposure_pct > 0 and signal.sector and signal.entry_price > 0:
-            sector_cap = ctx.total_capital * ctx.max_sector_exposure_pct / 100
-            new_value = signal.entry_price * qty
-            sector_open = ctx.sector_open_exposure_rupees.get(signal.sector, 0.0)
-            projected_sector = sector_open + new_value
-            if projected_sector > sector_cap:
-                return GateResult(
-                    "G7",
-                    GateDecision.BLOCK,
-                    f"Sector {signal.sector!r} exposure ₹{projected_sector:.0f} > cap "
-                    f"₹{sector_cap:.0f} (open ₹{sector_open:.0f} + new ₹{new_value:.0f})",
+        # Sector exposure cap (spec §6.4), swing only and per mode: this industry's deployed
+        # capital in THIS mode's swing book, including this trade, vs a % of total capital.
+        # earlier: one pharma bet was taken 4-6 times and its stops went together.
+        if (
+            ctx.max_sector_exposure_pct > 0
+            and engine == "swing"
+            and signal.sector
+            and signal.entry_price > 0
+        ):
+            # "live:<broker>" -> "live": every live broker's swing book counts together.
+            _sk = f"{_mode.split(':')[0]}:swing:{signal.sector}"
+            room.append(
+                (
+                    f"Sector {signal.sector!r} exposure ({_mode})",
+                    ctx.mode_sector_exposure_rupees.get(_sk, 0.0),
+                    ctx.total_capital * ctx.max_sector_exposure_pct / 100,
+                    signal.entry_price,
                 )
-        return GateResult("G7", GateDecision.PASS)
+            )
+
+        fit, why = qty, ""
+        for label, used, cap, per_unit in room:
+            units = max(0, int((cap - used) / per_unit + 1e-9))
+            if units < fit:
+                new_rupees = per_unit * qty
+                fit = units
+                why = (
+                    f"{label} ₹{used + new_rupees:.0f} > cap ₹{cap:.0f} "
+                    f"(open ₹{used:.0f} + new ₹{new_rupees:.0f})"
+                )
+        if fit >= qty:
+            return GateResult("G7", GateDecision.PASS)
+        if fit <= 0:
+            return GateResult("G7", GateDecision.BLOCK, why)
+        return GateResult(
+            "G7", GateDecision.MODIFY, f"Sized {qty}→{fit}: {why}", modified_quantity=fit
+        )
 
     def _g8_sl_sizing(self, signal: CRMSignal, ctx: CRMContext, qty: int) -> GateResult:
         if signal.stop_loss_pct <= 0:
@@ -1412,13 +1562,17 @@ class CentralRiskManager:
         if _seg8 in ("swing", "intraday") and _floor_cap > 0:
             risk_cap = _floor_cap
         elif _seg8 == "options" and ctx.max_options_structure_loss_per_trade > 0:
-            risk_cap = ctx.max_options_structure_loss_per_trade
+            risk_cap = _options_structure_cap(signal.strategy_name, ctx)
+        elif paper_own_book_cap(signal, ctx) > 0:  # paper own book (intraday or swing)
+            risk_cap = paper_own_book_cap(signal, ctx)
         elif _seg8 == "swing" and ctx.max_swing_loss_per_trade > 0:
             risk_cap = swing_risk_cap(signal.risk_pct, ctx)
         elif _seg8 == "intraday" and ctx.max_intraday_loss_per_trade > 0:
             risk_cap = intraday_risk_cap(ctx)
         else:
             risk_cap = effective_risk_cap(signal.risk_pct, ctx)
+        if is_same_day_option(signal):  # the cap fits the trade's own planned (stop-defined) risk
+            risk_cap = max(risk_cap, signal.risk_rupees)
 
         # Compute risk per share (= SL distance in rupees)
         if signal.entry_price > 0:
@@ -1498,6 +1652,19 @@ class CentralRiskManager:
                     f"{signal.meta.get('llm_reason') or 'no provider answered'}",
                 )
             return GateResult("G9", GateDecision.PASS, "[no-verdict] LLM gate not required")
+        # A paper intraday own book is a forward test of a frozen rule: a verdict that blocks
+        # trades would measure a different strategy. The verdict is recorded, not enforced.
+        if (
+            not required
+            and segment_of(signal) == "intraday"
+            and paper_own_book_cap(signal, ctx) > 0
+        ):
+            return GateResult(
+                "G9",
+                GateDecision.PASS,
+                f"[advisory] {signal.meta.get('llm_flag') or 'OK'} "
+                f"conf={float(signal.meta.get('llm_confidence', 1.0)):.2f}",
+            )
         if signal.meta.get("llm_flag", "") == "REJECT":
             return GateResult(
                 "G9",

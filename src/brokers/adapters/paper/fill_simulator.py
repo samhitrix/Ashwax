@@ -6,8 +6,10 @@ Given an OrderRequest and current LTP, determines if/how the order fills.
 
 Fill rules:
   MARKET:  fill immediately at ltp +/- slippage
-  LIMIT:   fill when ltp crosses the limit price
-  SL:      fill at limit price when ltp crosses trigger_price
+  LIMIT:   marketable at placement -> like MARKET (ltp +/- slippage), never worse than the limit
+           (an exchange fills it at the best available price, not at its own limit);
+           a resting order re-checked later (resting=True) fills at its limit
+  SL:     fill at limit price when ltp crosses trigger_price
   SL-M:    fill at market (ltp) when ltp crosses trigger_price
 """
 
@@ -26,12 +28,14 @@ def check_fill(
     ltp: float,
     order_id: str,
     slippage_bps: float = 5.0,
+    resting: bool = False,
 ) -> tuple[bool, Fill | None]:
     """
     Check if an order fills at the given ltp.
 
     Returns (filled, Fill) where Fill is None if the order does not fill.
-    slippage_bps: basis points of slippage applied to MARKET and SL-M fills.
+    slippage_bps: basis points of slippage applied to MARKET, SL-M and marketable LIMIT fills.
+    resting: True when re-checking an order already on the book (LIMIT fills at its limit).
     """
     order_type = order.order_type.upper()
     direction = order.direction.upper()
@@ -48,7 +52,15 @@ def check_fill(
 
     elif order_type == "LIMIT":
         if direction == "BUY" and ltp <= limit_price or direction == "SELL" and ltp >= limit_price:
-            fill_price = limit_price
+            # Paper used to fill every marketable LIMIT at its limit: each intraday entry and
+            # chased exit paid the full 0.15% chase cap. Live MIS entries (17, earlier
+            # filled at or better than the signal price.
+            if resting:
+                fill_price = limit_price
+            elif direction == "BUY":
+                fill_price = min(ltp * (1 + slippage_factor), limit_price)
+            else:
+                fill_price = max(ltp * (1 - slippage_factor), limit_price)
 
     elif order_type == "SL":
         if (

@@ -48,12 +48,14 @@ export function Reports() {
     <div className="space-y-6">
       <div>
         <h2 className="text-2xl font-bold text-white">Reports</h2>
-        <p className="text-gray-400">Closed-trade history up to yesterday — Paper and Live are kept separate</p>
+        <p className="text-gray-400">Closed-trade history up to yesterday</p>
       </div>
       <div className="flex flex-wrap items-center gap-6">
         <div className="flex gap-2">
-          {(['live', 'paper'] as const).map((m) => (
-            <button key={m} onClick={() => setMode(m)} className={pill(mode === m)}>{m === 'live' ? 'Live' : 'Paper'}</button>
+          {(['all', 'live', 'paper'] as const).map((m) => (
+            <button key={m} onClick={() => setMode(m)} className={pill(mode === m)}>
+              {m === 'all' ? 'All' : m === 'live' ? 'Live' : 'Paper'}
+            </button>
           ))}
         </div>
         <div className="flex gap-2 border-l border-gray-800 pl-6">
@@ -65,7 +67,11 @@ export function Reports() {
       {activeTab === 'tradebook' && <TradebookTab mode={mode} />}
       {activeTab === 'pnl' && <PnlTab mode={mode} />}
       {activeTab === 'options' && <OptionsHistoryTab mode={mode} />}
-      {activeTab === 'tax' && <TaxReportView mode={mode} />}
+      {activeTab === 'tax' && mode === 'all' && (
+        <p className="text-sm text-amber-400">Tax applies to live trades only — showing Live.</p>
+      )}
+      {/* Paper trades aren't taxable, so a Live + Paper tax figure would be meaningless. */}
+      {activeTab === 'tax' && <TaxReportView mode={mode === 'all' ? 'live' : mode} />}
     </div>
   );
 }

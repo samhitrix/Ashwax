@@ -34,6 +34,17 @@ class RegistrationError(ValueError):
     pass
 
 
+def _alert_registry_unreadable(exc: Exception) -> None:
+    from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+    operator_alerts.raise_alert(
+        f"strategies_registry.json cannot be read ({exc}). The last good enabled list stays in "
+        "use; if there is none, no strategy is loaded. Fix the file.",
+        source="strategy_registry_unreadable",
+        tier="CRITICAL",
+    )
+
+
 class StrategyRegistry:
     """
     Thread-safe read / single-writer strategy store.
@@ -55,6 +66,8 @@ class StrategyRegistry:
         self._compiler = compiler or USSCompiler()
         self._backtest = backtest_engine or BacktestEngine()
         self._dirs = strategy_dirs or _STRATEGY_DIRS
+        # Last enabled/disabled flags that could be read (None = never read).
+        self._last_enabled: dict[str, bool] | None = None
         self._strategies: dict[str, CompiledStrategy] = {}
         self._backtest_results: dict[str, BacktestResult] = {}
         self._backtest_computed_at: dict[str, datetime] = {}
@@ -262,8 +275,14 @@ class StrategyRegistry:
                 _reg = json.loads(_registry_path.read_text(encoding="utf-8"))
                 for entry in _reg.get("strategies", []):
                     _registry_enabled[entry["name"]] = bool(entry.get("enabled", True))
-            except (json.JSONDecodeError, KeyError) as exc:
-                logger.warning("Could not read strategies_registry.json: %s", exc)
+                self._last_enabled = dict(_registry_enabled)
+            except (OSError, json.JSONDecodeError, KeyError) as exc:
+                # Never fall back to "everything enabled": that switches disabled strategies on.
+                logger.critical("Could not read strategies_registry.json: %s", exc)
+                _alert_registry_unreadable(exc)
+                if self._last_enabled is None:
+                    return
+                _registry_enabled = dict(self._last_enabled)
 
         for directory in self._dirs:
             if not directory.exists():

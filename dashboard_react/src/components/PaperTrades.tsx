@@ -1,7 +1,17 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { FileText } from 'lucide-react';
 import { useApi } from '../hooks/useApi';
 import { cn } from '../utils/cn';
+import {
+  exitClass,
+  exitLabel,
+  fmtDay,
+  fmtMoney,
+  fmtPrice,
+  fmtWhen,
+  moneyClass,
+  strategyName,
+} from './paperTradesFormat';
 
 type Segment = 'INTRADAY' | 'SWING' | 'OPTIONS';
 
@@ -9,7 +19,6 @@ interface PaperTrade {
   symbol: string;
   direction: string;
   quantity: number;
-  product: string;
   segment: Segment;
   entryPrice: number;
   exitPrice: number;
@@ -24,11 +33,6 @@ interface PaperTrade {
   target: number;
   initialSl: number | null;
   initialTarget: number | null;
-  regime: string;
-  setupScore: number | null;
-  llmConfidence: number | null;
-  llmFlag: string;
-  llmReason: string;
   entryAt: string;
   closedAt: string;
   // options only: every leg of the structure, open and already-closed (per-leg stops)
@@ -47,46 +51,11 @@ interface PaperLeg {
   exitAt: string;
 }
 
-function exitReasonClass(reason: string): string {
-  if (reason.includes('TARGET')) return 'text-green-400';
-  if (reason.includes('SL')) return 'text-red-400';
-  return 'text-gray-400';
-}
-
-function llmFlagClass(flag: string): string {
-  if (flag === 'CONFIRM') return 'text-green-400';
-  if (flag === 'REJECT') return 'text-red-400';
-  return 'text-gray-400';
-}
-
-function dayKey(iso: string): string {
-  // entryAt is an ISO-ish timestamp string; take the date portion.
-  return iso ? iso.slice(0, 10) : 'unknown';
-}
-
-function pctFromEntry(entry: number, price: number, isLong: boolean): number {
-  // Signed % move from entry in the position's profit direction: negative for
-  // SL (max loss if hit), positive for Target — matches how "5% loss" reads.
-  return isLong ? ((price - entry) / entry) * 100 : ((entry - price) / entry) * 100;
-}
-
-function pctToTarget(t: PaperTrade): number | null {
-  const current = t.state === 'CLOSED' ? t.exitPrice : t.ltp;
-  if (current == null || !t.target || !t.entryPrice) return null;
-  const isLong = t.direction?.toLowerCase() === 'long';
-  const denominator = isLong ? t.target - t.entryPrice : t.entryPrice - t.target;
-  if (!denominator) return null;
-  const numerator = isLong ? current - t.entryPrice : t.entryPrice - current;
-  return (numerator / denominator) * 100;
-}
-
-function fmtTime(iso: string): string {
-  // Timestamps arrive as "YYYY-MM-DD HH:MM:SS+00:00"; render in the browser's
-  // local time zone (IST for the operator). '—' when absent/unparseable.
-  if (!iso) return '—';
-  const d = new Date(iso.replace(' ', 'T'));
-  return isNaN(d.getTime()) ? '—' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
+const UNFILLED_STATES: Record<string, string> = {
+  REJECTED: 'Rejected',
+  CANCELLED: 'Cancelled',
+  TIMED_OUT: 'Timed out',
+};
 
 const SEGMENT_TABS: { key: Segment | 'ALL'; label: string }[] = [
   { key: 'ALL', label: 'All Segments' },
@@ -95,26 +64,166 @@ const SEGMENT_TABS: { key: Segment | 'ALL'; label: string }[] = [
   { key: 'OPTIONS', label: 'Options' },
 ];
 
+// Fixed widths keep the columns lined up across the day cards.
+const COLUMNS: { label: string; width: string; right?: boolean }[] = [
+  { label: 'Symbol', width: '17%' },
+  { label: 'Segment', width: '7.5%' },
+  { label: 'Dir', width: '4.5%' },
+  { label: 'Strategy', width: '14%' },
+  { label: 'Qty', width: '4%', right: true },
+  { label: 'Entry', width: '7%', right: true },
+  { label: 'Exit / LTP', width: '7.5%', right: true },
+  { label: 'SL', width: '6.5%', right: true },
+  { label: 'Target', width: '6.5%', right: true },
+  { label: 'P&L', width: '7.5%', right: true },
+  { label: 'Time', width: '9%' },
+  { label: 'Exit Reason', width: '9%' },
+];
+
+const CELL = 'py-3 px-2';
+const NUM = 'py-3 px-2 text-right';
+
 function segmentBadgeClass(segment: Segment): string {
   if (segment === 'OPTIONS') return 'text-purple-400 bg-purple-500/10 border-purple-500/30';
   if (segment === 'SWING') return 'text-orange-400 bg-orange-500/10 border-orange-500/30';
   return 'text-cyan-400 bg-cyan-500/10 border-cyan-500/30';
 }
 
+function dayKey(iso: string): string {
+  // entryAt is an ISO-ish timestamp string; take the date portion.
+  return iso ? iso.slice(0, 10) : 'unknown';
+}
+
+function rowDay(t: PaperTrade): string {
+  // A closed trade's realized P&L belongs to the day it was booked, not the day it was
+  // entered (a spread opened yesterday and closed today was hidden under yesterday).
+  return dayKey(t.state === 'CLOSED' && t.closedAt ? t.closedAt : t.entryAt);
+}
+
+function rowPnl(t: PaperTrade): number | null {
+  return t.state === 'CLOSED' ? t.pnl : t.unrealizedPnl;
+}
+
+// Open trades add what partial exits / stopped-out legs already booked.
+function dayPnl(t: PaperTrade): number {
+  return t.state === 'CLOSED' ? t.pnl : (t.unrealizedPnl ?? 0) + t.partialPnlBooked;
+}
+
+function statusLabel(t: PaperTrade): string {
+  if (t.exitReason) return exitLabel(t.exitReason);
+  if (UNFILLED_STATES[t.state]) return UNFILLED_STATES[t.state];
+  if (t.state !== 'CLOSED' && t.segment !== 'OPTIONS' && !t.entryPrice) return 'Waiting to fill';
+  return '—';
+}
+
+// Net premium per unit to close an option structure (closed legs at their exit price, open
+// ones at LTP), signed like the entry: sold legs add, bought legs subtract.
+function exitPremium(legs: PaperLeg[], quantity: number): number | null {
+  if (!quantity || legs.some((l) => l.price == null)) return null;
+  return legs.reduce((s, l) => s + (l.direction === 'SELL' ? 1 : -1) * (l.price ?? 0) * l.quantity, 0) / quantity;
+}
+
+function LegRow({ leg, positionClosed, day }: { leg: PaperLeg; positionClosed: boolean; day: string }) {
+  const closed = leg.state === 'CLOSED';
+  const status = !closed ? 'Open' : leg.exitReason ? exitLabel(leg.exitReason) : 'Closed';
+  return (
+    <tr className={cn('border-b border-gray-900 text-xs bg-[#0d1117] text-gray-400', closed && !positionClosed && 'opacity-60')}>
+      <td className="py-1.5 pl-5 pr-2 break-words">↳ {leg.contract.split(':').pop()}</td>
+      <td />
+      <td className={cn('py-1.5 px-2 uppercase', leg.direction === 'BUY' ? 'text-blue-300' : 'text-orange-300')}>{leg.direction}</td>
+      <td />
+      <td className="py-1.5 px-2 text-right">{leg.quantity}</td>
+      <td className="py-1.5 px-2 text-right">{fmtPrice(leg.entry)}</td>
+      <td className="py-1.5 px-2 text-right">{fmtPrice(leg.price)}</td>
+      <td />
+      <td />
+      <td className={cn('py-1.5 px-2 text-right', moneyClass(leg.pnl ?? 0))}>{leg.pnl != null ? fmtMoney(leg.pnl) : '—'}</td>
+      <td className="py-1.5 px-2">{leg.exitAt ? fmtWhen(leg.exitAt, day) : ''}</td>
+      <td className={cn('py-1.5 px-2', exitClass(status))} title={leg.exitReason || undefined}>{status}</td>
+    </tr>
+  );
+}
+
+function TradeRows({ trade: t, day, expanded, onToggle }: { trade: PaperTrade; day: string; expanded: boolean; onToggle: () => void }) {
+  const isOptions = t.segment === 'OPTIONS';
+  const legs = t.legs ?? [];
+  const expandable = legs.length > 0;
+  const closed = t.state === 'CLOSED';
+  const pnl = rowPnl(t);
+  const status = statusLabel(t);
+  const direction = t.direction?.toLowerCase();
+  // An option structure's row quantity is its largest leg (the API drops closed legs from it).
+  const quantity = isOptions && expandable ? Math.max(...legs.map((l) => l.quantity)) : t.quantity;
+  // For options the API's entryPrice is the whole structure's net premium in rupees;
+  // per unit it reads like the leg prices underneath.
+  const entry = isOptions ? (quantity ? t.entryPrice / quantity : 0) : t.entryPrice;
+  const exit = isOptions ? exitPremium(legs, quantity) : closed ? t.exitPrice : t.ltp;
+
+  return (
+    <Fragment>
+      <tr
+        className={cn('border-b border-gray-900 text-gray-200', expandable && 'cursor-pointer hover:bg-white/5')}
+        onClick={expandable ? onToggle : undefined}
+        onKeyDown={expandable ? (e) => e.key === 'Enter' && onToggle() : undefined}
+        tabIndex={expandable ? 0 : undefined}
+        aria-expanded={expandable ? expanded : undefined}
+      >
+        <td className={cn(CELL, 'pl-0 font-medium break-words')}>
+          {isOptions ? `${t.symbol.split(' ')[0].split(':').pop()} ${strategyName(t.strategy).toLowerCase()}` : t.symbol.split(':').pop()}
+          {expandable && <span className="text-gray-500"> {expanded ? '▾' : '▸'}</span>}
+        </td>
+        <td className={CELL}>
+          <span className={cn('px-2 py-0.5 rounded text-xs font-medium border', segmentBadgeClass(t.segment))}>{t.segment}</span>
+        </td>
+        <td className={cn(CELL, 'font-medium uppercase', direction === 'long' ? 'text-green-400' : direction ? 'text-red-400' : 'text-gray-500')}>
+          {t.direction || '—'}
+        </td>
+        <td className={cn(CELL, 'text-gray-400 break-words')}>{strategyName(t.strategy)}</td>
+        <td className={NUM}>{quantity}</td>
+        <td className={NUM} title={isOptions && entry ? `Net premium per unit; ₹${fmtPrice(t.entryPrice)} in total` : undefined}>
+          {fmtPrice(entry)}
+        </td>
+        <td className={NUM} title={isOptions && exit != null ? `Net premium per unit ${closed ? 'at exit' : 'now'}` : undefined}>
+          {/* A structure that expired worthless really is 0.00, not a missing price. */}
+          {isOptions && exit === 0 ? '0.00' : fmtPrice(exit)}
+        </td>
+        <td className={cn(NUM, 'text-gray-400')} title={t.initialSl != null && t.initialSl !== t.sl ? `Started at ${fmtPrice(t.initialSl)}` : undefined}>
+          {fmtPrice(t.sl)}
+        </td>
+        <td className={cn(NUM, 'text-gray-400')} title={t.initialTarget != null && t.initialTarget !== t.target ? `Started at ${fmtPrice(t.initialTarget)}` : undefined}>
+          {fmtPrice(t.target)}
+        </td>
+        <td className={cn(NUM, 'font-semibold', pnl == null ? 'text-gray-500' : moneyClass(pnl))}>
+          {pnl == null ? '—' : fmtMoney(pnl)}
+          {t.partialPnlBooked !== 0 && (
+            <span className={cn('block text-xs font-normal', moneyClass(t.partialPnlBooked))} title={closed ? 'Included in the P&L above' : 'Already booked, counted in the day total'}>
+              {fmtMoney(t.partialPnlBooked)} booked
+            </span>
+          )}
+        </td>
+        <td className={cn(CELL, 'text-gray-400 whitespace-nowrap')}>
+          {fmtWhen(t.entryAt, day)}
+          {t.closedAt && ` – ${fmtWhen(t.closedAt, day)}`}
+        </td>
+        <td className={cn(CELL, 'pr-0', exitClass(status))} title={t.exitReason || undefined}>{status}</td>
+      </tr>
+      {expanded && legs.map((leg) => <LegRow key={leg.contract} leg={leg} positionClosed={closed} day={day} />)}
+    </Fragment>
+  );
+}
+
 export function PaperTrades() {
   const { data } = useApi<PaperTrade[]>('/api/paper_trades', 5000);
   const allTrades = data ?? [];
   const today = new Date().toISOString().slice(0, 10);
-  const [open, setOpen] = useState<Record<string, boolean>>({ [today]: true });
+  const [openDays, setOpenDays] = useState<Record<string, boolean>>({ [today]: true });
+  const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
   const [segment, setSegment] = useState<Segment | 'ALL'>('ALL');
 
   const trades = segment === 'ALL' ? allTrades : allTrades.filter((t) => t.segment === segment);
 
   const byDay = trades.reduce<Record<string, PaperTrade[]>>((acc, t) => {
-    // A closed trade's realized P&L belongs to the day it was booked, not the day it was
-    // entered (a spread opened yesterday and closed today was hidden under yesterday).
-    const k = dayKey(t.state === 'CLOSED' && t.closedAt ? t.closedAt : t.entryAt);
-    (acc[k] ??= []).push(t);
+    (acc[rowDay(t)] ??= []).push(t);
     return acc;
   }, {});
   const days = Object.keys(byDay).sort().reverse();
@@ -151,171 +260,47 @@ export function PaperTrades() {
 
       {days.map((day) => {
         const rows = byDay[day];
-        const net = rows.reduce(
-          (s, t) => s + (t.state === 'CLOSED' ? t.pnl : (t.unrealizedPnl ?? 0)),
-          0,
-        );
-        const isOpen = open[day] ?? false;
+        const net = rows.reduce((s, t) => s + dayPnl(t), 0);
+        const isOpen = openDays[day] ?? false;
         return (
           <div key={day} className="bg-[#161b22] rounded-xl border border-gray-800">
             <button
               className="w-full flex items-center justify-between px-6 py-4"
-              onClick={() => setOpen((o) => ({ ...o, [day]: !isOpen }))}
+              aria-expanded={isOpen}
+              onClick={() => setOpenDays((o) => ({ ...o, [day]: !isOpen }))}
             >
               <span className="font-semibold text-white">
-                {day === today ? 'Today' : day} · {rows.length} trade{rows.length === 1 ? '' : 's'}
+                {isOpen ? '▾' : '▸'} {day === today ? 'Today' : fmtDay(day)}
+                <span className="font-normal text-gray-400"> · {rows.length} trade{rows.length === 1 ? '' : 's'}</span>
               </span>
-              <span className={cn('font-mono font-bold', net >= 0 ? 'text-green-400' : 'text-red-400')}>
-                {net >= 0 ? '+' : ''}₹{net.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-              </span>
+              <span className={cn('text-lg font-bold tabular-nums', moneyClass(net))}>{fmtMoney(net)}</span>
             </button>
             {isOpen && (
               <div className="px-6 pb-4 overflow-x-auto">
-                <table className="w-full text-sm">
+                <table className="w-full min-w-[1100px] table-fixed text-sm tabular-nums">
+                  <colgroup>
+                    {COLUMNS.map((c) => <col key={c.label} style={{ width: c.width }} />)}
+                  </colgroup>
                   <thead>
-                    <tr className="text-gray-400 text-left border-b border-gray-800">
-                      <th className="py-2 pr-4">Symbol</th>
-                      <th className="py-2 pr-4">Segment</th>
-                      <th className="py-2 pr-4">Dir</th>
-                      <th className="py-2 pr-4">Type</th>
-                      <th className="py-2 pr-4">Strategy</th>
-                      <th className="py-2 pr-4">Regime</th>
-                      <th className="py-2 pr-4">Setup</th>
-                      <th className="py-2 pr-4">LLM</th>
-                      <th className="py-2 pr-4">Qty</th>
-                      <th className="py-2 pr-4">Entry</th>
-                      <th className="py-2 pr-4">Exit</th>
-                      <th className="py-2 pr-4">SL</th>
-                      <th className="py-2 pr-4">Target</th>
-                      <th className="py-2 pr-4">To Target</th>
-                      <th className="py-2 pr-4">LTP</th>
-                      <th className="py-2 pr-4">P&L</th>
-                      <th className="py-2 pr-4">Entry Time</th>
-                      <th className="py-2 pr-4">Exit Time</th>
-                      <th className="py-2 pr-4">Exit Reason</th>
-                      <th className="py-2 pr-4">State</th>
+                    <tr className="text-gray-400 border-b border-gray-800">
+                      {COLUMNS.map((c, i) => (
+                        <th key={c.label} className={cn('py-2 px-2', i === 0 && 'pl-0', c.right ? 'text-right' : 'text-left')}>{c.label}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {rows.flatMap((t, i) => [
-                      <tr key={i} className="border-b border-gray-900 text-gray-200">
-                        <td className="py-2 pr-4 font-medium">{t.symbol.split(':').pop()}</td>
-                        <td className="py-2 pr-4">
-                          <span className={cn('px-2 py-0.5 rounded text-xs font-medium border', segmentBadgeClass(t.segment))}>
-                            {t.segment}
-                          </span>
-                        </td>
-                        <td className={cn('py-2 pr-4 font-medium uppercase', t.direction?.toLowerCase() === 'long' ? 'text-green-400' : 'text-red-400')}>{t.direction || '—'}</td>
-                        <td className="py-2 pr-4 text-gray-400">{t.product || '—'}</td>
-                        <td className="py-2 pr-4 text-gray-400">{t.strategy}</td>
-                        <td className="py-2 pr-4 text-gray-400">{t.regime || '—'}</td>
-                        <td className="py-2 pr-4 font-mono text-gray-400">{t.setupScore != null ? t.setupScore.toFixed(0) : '—'}</td>
-                        <td className={cn('py-2 pr-4', llmFlagClass(t.llmFlag))} title={t.llmReason || undefined}>
-                          {t.llmFlag ? `${t.llmFlag}${t.llmConfidence != null ? ` ${t.llmConfidence.toFixed(2)}` : ''}` : '—'}
-                        </td>
-                        <td className="py-2 pr-4 font-mono">{t.quantity}</td>
-                        <td className="py-2 pr-4 font-mono">{t.entryPrice.toFixed(2)}</td>
-                        <td className="py-2 pr-4 font-mono">{t.state === 'CLOSED' ? t.exitPrice.toFixed(2) : '—'}</td>
-                        <td className="py-2 pr-4 font-mono text-gray-400">
-                          {t.initialSl != null ? t.initialSl.toFixed(2) : (t.sl ? t.sl.toFixed(2) : '—')}
-                          {t.initialSl != null && t.sl && Math.abs(t.sl - t.initialSl) > 0.01 && (
-                            <span className="text-gray-600"> → {t.sl.toFixed(2)}</span>
-                          )}
-                          {t.sl > 0 && t.entryPrice > 0 && (() => {
-                            const slPct = pctFromEntry(t.entryPrice, t.sl, t.direction?.toLowerCase() === 'long');
-                            return (
-                              <span className={slPct >= 0 ? 'text-green-400' : 'text-red-400'}>
-                                {' '}({slPct >= 0 ? '+' : ''}{slPct.toFixed(1)}%)
-                              </span>
-                            );
-                          })()}
-                        </td>
-                        <td className="py-2 pr-4 font-mono text-gray-400">
-                          {t.initialTarget != null ? t.initialTarget.toFixed(2) : (t.target ? t.target.toFixed(2) : '—')}
-                          {t.initialTarget != null && t.target && Math.abs(t.target - t.initialTarget) > 0.01 && (
-                            <span className="text-gray-600"> → {t.target.toFixed(2)}</span>
-                          )}
-                          {t.target > 0 && t.entryPrice > 0 && (
-                            <span className="text-green-400">
-                              {' '}(+{pctFromEntry(t.entryPrice, t.target, t.direction?.toLowerCase() === 'long').toFixed(1)}%)
-                            </span>
-                          )}
-                        </td>
-                        {(() => {
-                          const pct = pctToTarget(t);
-                          if (pct == null) {
-                            return <td className="py-2 pr-4 font-mono text-gray-500">—</td>;
-                          }
-                          return (
-                            <td
-                              className={cn(
-                                'py-2 pr-4 font-mono',
-                                pct >= 100 ? 'text-green-400' : pct >= 0 ? 'text-gray-300' : 'text-red-400',
-                              )}
-                            >
-                              {pct.toFixed(0)}%
-                            </td>
-                          );
-                        })()}
-                        <td
-                          className={cn(
-                            'py-2 pr-4 font-mono',
-                            t.ltp == null
-                              ? 'text-gray-500'
-                              : (t.ltp >= t.entryPrice) === (t.direction?.toLowerCase() === 'long')
-                                ? 'text-green-400'
-                                : 'text-red-400',
-                          )}
-                        >
-                          {t.ltp != null ? t.ltp.toFixed(2) : '—'}
-                        </td>
-                        {(() => {
-                          const isClosed = t.state === 'CLOSED';
-                          const val = isClosed ? t.pnl : t.unrealizedPnl;
-                          if (val == null) {
-                            return <td className="py-2 pr-4 font-mono text-gray-500">—</td>;
-                          }
-                          return (
-                            <td className={cn('py-2 pr-4 font-mono', val >= 0 ? 'text-green-400' : 'text-red-400')}>
-                              {`${val >= 0 ? '+' : ''}${val.toFixed(0)}`}
-                              {!isClosed && <span className="text-gray-600" title="live unrealized P&L"> ⋯</span>}
-                              {t.partialPnlBooked !== 0 && (
-                                <span className="block text-xs text-green-400" title={isClosed ? 'Included in the P&L above (booked via partial exit)' : 'Already booked via partial exit'}>
-                                  ₹{t.partialPnlBooked.toFixed(0)} booked
-                                </span>
-                              )}
-                            </td>
-                          );
-                        })()}
-                        <td className="py-2 pr-4 font-mono text-gray-400">{fmtTime(t.entryAt)}</td>
-                        <td className="py-2 pr-4 font-mono text-gray-400">{fmtTime(t.closedAt)}</td>
-                        <td className={cn('py-2 pr-4', exitReasonClass(t.exitReason))}>{t.exitReason || '—'}</td>
-                        <td className="py-2 pr-4">{t.state}</td>
-                      </tr>
-                    ,
-                      ...(t.legs ?? []).map((leg) => (
-                        <tr key={`${i}-${leg.contract}`} className={cn('border-b border-gray-900 text-xs bg-[#0d1117]', leg.state === 'CLOSED' && t.state !== 'CLOSED' ? 'text-gray-500 opacity-60' : 'text-gray-400')}>
-                          <td className="py-1 pl-6 pr-4 font-mono" colSpan={2}>↳ {leg.contract.split(':').pop()}</td>
-                          <td className={cn('py-1 pr-4 uppercase', leg.direction === 'BUY' ? 'text-blue-300' : 'text-orange-300')}>{leg.direction}</td>
-                          <td className="py-1 pr-4" colSpan={5}>
-                            <span className={cn('px-1.5 py-0.5 rounded border', leg.state === 'CLOSED' ? 'text-red-300 border-red-500/30' : 'text-green-300 border-green-500/30')}>
-                              {leg.state === 'CLOSED' ? 'CLOSED' : 'OPEN'}
-                            </span>
-                            {leg.exitReason ? ` ${leg.exitReason}` : ''}
-                          </td>
-                          <td className="py-1 pr-4 font-mono">{leg.quantity}</td>
-                          <td className="py-1 pr-4 font-mono">{leg.entry.toFixed(2)}</td>
-                          <td className="py-1 pr-4 font-mono">{leg.state === 'CLOSED' && leg.price != null ? leg.price.toFixed(2) : '—'}</td>
-                          <td className="py-1 pr-4" colSpan={3}></td>
-                          <td className="py-1 pr-4 font-mono">{leg.state !== 'CLOSED' && leg.price != null ? leg.price.toFixed(2) : '—'}</td>
-                          <td className={cn('py-1 pr-4 font-mono', (leg.pnl ?? 0) >= 0 ? 'text-green-400' : 'text-red-400')}>
-                            {leg.pnl != null ? `${leg.pnl >= 0 ? '+' : ''}${leg.pnl.toFixed(0)}` : '—'}
-                          </td>
-                          <td className="py-1 pr-4 font-mono">{leg.exitAt ? fmtTime(leg.exitAt) : ''}</td>
-                          <td className="py-1 pr-4" colSpan={3}></td>
-                        </tr>
-                      )),
-                    ])}
+                    {rows.map((t) => {
+                      const key = `${t.symbol}|${t.entryAt}|${t.strategy}`;
+                      return (
+                        <TradeRows
+                          key={key}
+                          trade={t}
+                          day={day}
+                          expanded={openRows[key] ?? false}
+                          onToggle={() => setOpenRows((o) => ({ ...o, [key]: !o[key] }))}
+                        />
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

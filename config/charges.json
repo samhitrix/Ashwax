@@ -19,6 +19,30 @@
         "brokerage_flat": 20.0,
         "stt_sell_pct": 0.0015,
         "exchange_pct": 0.0003553,
+        "exchange_pct_bse": 0.000325,
+        "sebi_per_crore": 10.0,
+        "stamp_buy_pct": 3e-05,
+        "gst_rate": 0.18
+      }
+    },
+    "flattrade": {
+      "equity": {
+        "brokerage_flat": 0.0,
+        "brokerage_max_pct": 0.0,
+        "stt_delivery_sell_pct": 0.001,
+        "stt_intraday_sell_pct": 0.00025,
+        "exchange_pct": 3.07e-05,
+        "sebi_per_crore": 10.0,
+        "stamp_delivery_buy_pct": 0.00015,
+        "stamp_intraday_buy_pct": 3e-05,
+        "gst_rate": 0.18,
+        "dp_charge_per_scrip": 23.6
+      },
+      "options": {
+        "brokerage_flat": 0.0,
+        "stt_sell_pct": 0.0015,
+        "exchange_pct": 0.0003553,
+        "exchange_pct_bse": 0.000325,
         "sebi_per_crore": 10.0,
         "stamp_buy_pct": 3e-05,
         "gst_rate": 0.18
@@ -41,6 +65,7 @@
         "brokerage_flat": 20.0,
         "stt_sell_pct": 0.0015,
         "exchange_pct": 0.0003553,
+        "exchange_pct_bse": 0.000325,
         "sebi_per_crore": 10.0,
         "stamp_buy_pct": 3e-05,
         "gst_rate": 0.18

@@ -109,7 +109,7 @@ async def test_end_date_is_capped_before_today(monkeypatch: pytest.MonkeyPatch) 
 async def test_invalid_mode_and_date_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "_db_pool", _Pool([], []))
     with pytest.raises(HTTPException) as e1:
-        await server.get_reports_tradebook(mode="all")
+        await server.get_reports_tradebook(mode="both")
     assert e1.value.status_code == 400
     with pytest.raises(HTTPException) as e2:
         await server.get_reports_tradebook(mode="live", date_from="garbage")

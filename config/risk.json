@@ -26,6 +26,8 @@
   },
   "portfolio_risk": {
     "max_intraday_open_risk_pct": 0.4,
+    "max_sector_exposure_pct": 25,
+    "_note_sector": "Details removed from the public copy.",
     "_note": "Details removed from the public copy."
   },
   "volatility_adjustment": {
@@ -58,11 +60,19 @@
     "medium_max_pct": 6,
     "medium_reduce_pct": 50,
     "high_action": "EXIT_FULLY",
-    "long_weekend_min": "MEDIUM"
+    "long_weekend_min": "MONITOR",
+    "max_overnight_exposure_pct": 0
+  },
+  "live_loss_halt": {
+    "_what_this_means": "Details removed from the public copy.",
+    "enabled": false,
+    "lookback_days": 28,
+    "max_loss_pct_of_equity": 3.0
   },
   "cost_tracking": {
     "max_cost_pct_of_gross": 30,
-    "halt_after_negative_weeks": 4,
+    "paper_warn_after_negative_weeks": 4,
+    "_paper_warn_note": "Details removed from the public copy.",
     "auto_raise_quality_on_overtrade": 5
   },
   "backtest_override": {

@@ -178,3 +178,74 @@ async def test_paper_positions_are_never_checked_against_a_broker(monkeypatch) -
     await desk.sync_with_broker()
     clock.t += sd._FLAT_CONFIRM_S
     assert await desk.sync_with_broker() == 0 and "K" in desk.positions
+
+
+# earlier operator rule: an exit closes the quantity the broker actually holds for that leg.
+async def test_exit_closes_everything_the_broker_holds_not_just_our_record(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    desk, book, repo, alerts, _clock, pos = _live(monkeypatch)
+    short_pe = pos.income_legs[0]
+    book.net[short_pe.tradingsymbol] = 2 * sd._signed_qty(short_pe)
+    ok = await desk.close_single_leg(pos, short_pe, ltp=40.0, now=_now(), reason="SL")
+    assert ok is True
+    assert [(leg.tradingsymbol, leg.lots) for leg, _ in book.closed] == [
+        (short_pe.tradingsymbol, 2)
+    ]
+    assert repo.leg_exits[-1]["lots"] == 2 and repo.leg_exits[-1]["qty_from_broker"] is True
+    assert any(a["source"].startswith("options_leg_broker_qty:K:") for a in alerts)
+
+
+async def test_exit_of_a_partly_closed_leg_sends_only_what_is_left(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    desk, book, _repo, _alerts, clock, pos = _live(monkeypatch)
+    short_pe = pos.income_legs[0]
+    short_pe.lots = 2
+    book.net[short_pe.tradingsymbol] = -short_pe.lot_size  # one of the two lots closed by hand
+    ok = await desk.close_single_leg(pos, short_pe, ltp=40.0, now=_now(), reason="SL")
+    assert ok is False and book.closed == []  # a lagging book: confirm with a second read
+    clock.t += sd._FLAT_CONFIRM_S
+    ok = await desk.close_single_leg(pos, short_pe, ltp=40.0, now=_now(), reason="SL")
+    assert ok is True and [leg.lots for leg, _ in book.closed] == [1]
+
+
+async def test_exit_never_takes_another_positions_quantity(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    desk, book, _repo, _alerts, _clock, pos = _live(monkeypatch)
+    other = _iron_condor_position("O")
+    other.exec_broker, other.is_paper = "kite", False
+    desk.positions["O"] = other
+    short_pe = pos.income_legs[0]
+    # ours 1 lot + the other position's 1 lot + 1 extra lot
+    book.net = {k: 2 * v for k, v in book.net.items()}
+    book.net[short_pe.tradingsymbol] = 3 * sd._signed_qty(short_pe)
+    assert await desk.close_single_leg(pos, short_pe, ltp=40.0, now=_now(), reason="SL")
+    assert [leg.lots for leg, _ in book.closed] == [2]  # ours + extra, the other's lot stays
+
+
+async def test_exit_does_not_buy_back_a_holding_in_another_product(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    desk, book, _repo, _alerts, _clock, pos = _live(monkeypatch)
+    short_pe = pos.income_legs[0]
+    ours = sd._signed_qty(short_pe)
+    book.net[short_pe.tradingsymbol] = 2 * ours
+
+    async def _by_product() -> dict[tuple[str, str], int]:
+        k = short_pe.tradingsymbol
+        return {(k, short_pe.product): ours, (k, "INTRADAY"): ours}
+
+    book.product_quantities = _by_product  # type: ignore[attr-defined]
+    assert await desk.close_single_leg(pos, short_pe, ltp=40.0, now=_now(), reason="SL")
+    assert [leg.lots for leg, _ in book.closed] == [1]
+
+
+async def test_opposite_position_at_broker_still_sends_nothing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    desk, book, _repo, _alerts, clock, pos = _live(monkeypatch)
+    short_pe = pos.income_legs[0]
+    book.net[short_pe.tradingsymbol] = -sd._signed_qty(short_pe)  # broker is LONG
+    clock.t += sd._FLAT_CONFIRM_S
+    ok = await desk.close_single_leg(pos, short_pe, ltp=40.0, now=_now(), reason="SL")
+    assert ok is False and book.closed == []
+
+
+async def test_held_partial_close_resumes_with_the_brokers_quantity(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    desk, book, _repo, _alerts, _clock, pos = _live(monkeypatch)
+    short_pe = pos.income_legs[0]
+    book.net[short_pe.tradingsymbol] = 2 * sd._signed_qty(short_pe)
+    assert await desk._reconcile_unsent_legs(pos) is True
+    assert short_pe.lots == 2

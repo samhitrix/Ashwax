@@ -143,6 +143,34 @@ async def test_sweep_includes_open_unrealized_loss_not_just_realized() -> None:
         budget_module._current_equity = None
 
 
+async def test_designed_loss_floors_the_cap_so_a_planned_stop_is_never_cut(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # test equity x 0.25% = Rs5,000 % cap; the position's own planned worst loss is Rs8,000 -> cap Rs10,000.
+    desk, _ = _desk(_rich_chain(), repo=_FakeRepo())
+    from src.risk import budget as budget_module
+
+    monkeypatch.setattr(budget_module, "_current_equity", 2_000_000.0)
+    pos = _pos("B1", SHORT_PREMIUM_TYPE)
+    pos.meta["designed_max_loss"] = 8_000.0
+    desk.positions["B1"] = pos
+    desk._realized_today_by_strategy = {
+        (SHORT_PREMIUM_TYPE, True): -9_000.0
+    }  # past % cap, inside plan
+    await desk.sweep_strategy_daily_loss(_TODAY, current_prices={})
+    assert "B1" in desk.positions
+    desk._realized_today_by_strategy = {
+        (SHORT_PREMIUM_TYPE, True): -10_500.0
+    }  # stop failed, past 1.25x
+    await desk.sweep_strategy_daily_loss(_TODAY, current_prices={})
+    assert "B1" not in desk.positions
+
+
+def test_short_premium_entries_get_past_the_all_options_breaker_to_be_cut_in_size() -> None:
+    desk, _ = _desk(_rich_chain())
+    desk._entries_halted_by_mode[True] = _TODAY
+    assert desk.entries_blocked_reason(_TODAY, 1e12, True) == "daily_pnl_circuit_breaker"
+    assert desk.entries_blocked_reason(_TODAY, 1e12, True, breaker_cuts_size=True) is None
+
+
 async def test_sweep_does_not_reclose_an_already_halted_strategy() -> None:
     desk, executor = _desk(_rich_chain(), repo=_FakeRepo())
     from src.risk import budget as budget_module

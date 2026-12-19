@@ -161,6 +161,7 @@ def _alert_llm(message: str, *, source: str, purpose: str | None, tier: str = "C
     operator_alerts.raise_alert(
         message,
         source=source,
+        display={"mode": "SYSTEM"},
         tier=tier,
         dedupe_seconds=minutes * 60.0,
         push_title=f"LLM {purpose}",

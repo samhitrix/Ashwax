@@ -208,10 +208,13 @@ async def test_multi_day_swing_keeps_its_entry_and_fixes_the_exit() -> None:
     assert args[2] == 490.0
 
 
-async def test_same_strike_traded_twice_is_untouched() -> None:
+async def test_same_strike_traded_twice_leaves_that_leg_untouched() -> None:
     pool = _Pool([], [_sensex()])
     orders = [*SENSEX_ORDERS, _o("INDEX26JAN20000PE", "SELL", 20, 200.0)]
-    assert await sweep.reconcile_closed_fills(pool, _broker(orders)) == []
+    assert await sweep.reconcile_closed_fills(pool, _broker(orders))
+    pe, ce = json.loads(pool.updates[0][1][1])["closed"]
+    assert (pe["premium"], pe["exit_premium"]) == (110.0, 170.0)  # ambiguous: DB kept
+    assert (ce["premium"], ce["exit_premium"]) == (119.0, 185.0)
 
 
 # ── fills matched by round trip, so a manual exit or a stray order never blinds it ──
@@ -228,7 +231,7 @@ def _straddle_closed_by_hand() -> dict:
     leg = dict(lots=1, lot_size=20, direction="SELL", product="INTRADAY")
     return {
         "position_id": "OPT-X",
-        "realized_pnl": 900.0,
+        "realized_pnl": 1180.0,
         "opened_at": _t(10, 5),
         "legs": {
             "income": [],
@@ -303,3 +306,66 @@ async def test_each_broker_is_checked_with_its_own_name() -> None:
 
     await sweep.reconcile_closed_fills(_P([], []), _broker([]), "angel_one")
     assert seen and all(a == ("angel_one",) for a in seen)
+
+
+# earlier: the broker's trip held more than the record (untracked quantity in the same strike),
+# so no exact-quantity trip existed and the exit stayed the estimate -- for BOTH legs.
+def _straddle_with_extra_quantity() -> dict:
+    leg = dict(lots=2, lot_size=20, direction="SELL", product="INTRADAY", exit_estimated=True)
+    return {
+        "position_id": "OPT-Q",
+        "realized_pnl": 880.0,
+        "opened_at": _t(10, 10),
+        "legs": {
+            "income": [],
+            "protection": [],
+            "closed": [
+                {**leg, "tradingsymbol": "BFO:IDXB00100PE", "premium": 95.0, "exit_premium": 140.0},
+                {**leg, "tradingsymbol": "BFO:IDXB00100CE", "premium": 115.0, "exit_premium": 48.0},
+            ],
+        },
+    }
+
+
+EXTRA_PE_ORDERS = [
+    _o("IDXB00100PE", "SELL", 40, 100.0, at=_t(10, 0)),
+    _o("IDXB00100PE", "BUY", 20, 95.0, at=_t(10, 5)),
+    _o("IDXB00100PE", "SELL", 20, 90.0, at=_t(10, 10)),
+    _o("IDXB00100PE", "BUY", 40, 130.0, at=_t(13, 0)),
+]
+CE_ORDERS = [
+    _o("IDXB00100CE", "SELL", 20, 110.0, at=_t(10, 3)),
+    _o("IDXB00100CE", "SELL", 20, 120.0, at=_t(10, 10)),
+    _o("IDXB00100CE", "BUY", 40, 50.0, at=_t(13, 0)),
+]
+
+
+async def test_exit_comes_from_the_closing_fills_when_the_broker_traded_more() -> None:
+    sweep._logged.clear()
+    pool = _Pool([], [_straddle_with_extra_quantity()])
+    assert await sweep.reconcile_closed_fills(pool, _broker(EXTRA_PE_ORDERS + CE_ORDERS))
+    _sql, args = pool.updates[0]
+    pe, ce = json.loads(args[1])["closed"]
+    assert (pe["premium"], pe["exit_premium"]) == (95.0, 130.0)  # entry stays the record's
+    assert (ce["premium"], ce["exit_premium"]) == (115.0, 50.0)
+    assert "exit_estimated" not in pe and "exit_estimated" not in ce
+    assert args[2] == (95.0 - 130.0) * 40 + (115.0 - 50.0) * 40
+
+
+async def test_a_leg_with_no_fills_does_not_stop_the_other_being_corrected() -> None:
+    sweep._logged.clear()
+    pool = _Pool([], [_straddle_with_extra_quantity()])
+    assert await sweep.reconcile_closed_fills(pool, _broker(CE_ORDERS))
+    _sql, args = pool.updates[0]
+    pe, ce = json.loads(args[1])["closed"]
+    assert pe["exit_premium"] == 140.0 and pe["exit_estimated"] is True
+    assert ce["exit_premium"] == 50.0
+    assert args[2] == (95.0 - 140.0) * 40 + (115.0 - 50.0) * 40
+
+
+async def test_a_larger_trip_still_open_at_broker_corrects_nothing() -> None:
+    sweep._logged.clear()
+    pool = _Pool([], [_straddle_with_extra_quantity()])
+    still_open = [*EXTRA_PE_ORDERS[:3], _o("IDXB00100PE", "BUY", 20, 130.0, at=_t(13, 0))]
+    assert await sweep.reconcile_closed_fills(pool, _broker(still_open)) == []
+    assert pool.updates == []

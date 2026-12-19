@@ -7,7 +7,7 @@ gained/lost: by exit reason, direction, entry time-of-day, day-of-week,
 symbol and month. Footer scores the combined trade list with the engine's
 own PASS/FAIL thresholds.
 
-All metrics are PRE-COST: BacktestEngine models no brokerage/STT/slippage.
+Metrics are AFTER-COST (broker charges + slippage); --cost-pct 0 shows them without.
 
 Usage:
     python scripts/strategy_diagnosis.py                                # all enabled specs
@@ -209,7 +209,6 @@ def print_report(name: str, trades: list[dict], result, intraday: bool) -> None:
         f"WR={result.win_rate:.1%} PF={result.profit_factor:.2f} "
         f"E={result.expectancy_r:+.3f}R maxDD={result.max_drawdown_r:.1f}R"
     )
-    print("  NOTE: metrics are PRE-COST (engine models no slippage/brokerage)")
 
 
 async def diagnose(
@@ -220,7 +219,7 @@ async def diagnose(
     json_out: Path | None,
     summary_only: bool = False,
     eval_from: datetime | None = None,
-    cost_pct: float = 0.0,
+    cost_pct: float | None = None,
     symbols: list[str] | None = None,
 ) -> None:
     strategy = compile_spec(spec_path)
@@ -272,7 +271,7 @@ async def diagnose(
                         "entry_ts": str(ts_ist),
                         "direction": str(s.direction),
                         "exit_reason": s.exit_reason,
-                        "pnl_r": float(s.pnl_r) - engine._cost_r(s),
+                        "pnl_r": float(s.pnl_r) - engine._cost_r(s, intraday),
                         "partial_r": None if s.partial_r is None else float(s.partial_r),
                         "tod": f"{ts_ist.hour:02d}:{ts_ist.minute // 30 * 30:02d}",
                         "dow": ts_ist.strftime("%a"),
@@ -283,7 +282,7 @@ async def diagnose(
                 s for s in result.signals if eval_from is None or pd.Timestamp(s.date) >= eval_from
             )
 
-    score = engine._score(name, all_signals)
+    score = engine._score(name, all_signals, intraday)
     window = f"{from_dt or 'begin'} -> {to_dt or 'end'}"
     if json_out:
         json_out.write_text(json.dumps({"strategy": name, "window": window, "trades": trades}))
@@ -321,9 +320,9 @@ async def main() -> None:
         "--cost-pct",
         dest="cost_pct",
         type=float,
-        default=0.0,
-        help="round-trip transaction cost as %% of notional "
-        "(converted to R per trade via its stop distance)",
+        default=None,
+        help="round-trip transaction cost as %% of notional (converted to R per "
+        "trade via its stop distance); default: broker charges + slippage",
     )
     ap.add_argument(
         "--universe",

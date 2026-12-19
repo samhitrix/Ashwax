@@ -1,4 +1,4 @@
-"""Outcome memory shared by the LLM agents: paper and live closed
+"""Outcome memory shared by the LLM agents (earlier: paper and live closed
 trades are tagged and aggregated separately, and the swing prompt now carries them.
 Made-up symbols/values only."""
 

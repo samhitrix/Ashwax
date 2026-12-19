@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import logging
 import time
 from typing import TYPE_CHECKING, Any
@@ -97,7 +98,23 @@ class TickIngester:
         self._window_start = time.monotonic()
         for sym in symbols:
             self._registry.register(sym)
-        await self._broker.subscribe_ticks(symbols, self._on_tick)  # type: ignore[call-arg]
+        # Only an adapter whose subscribe_ticks takes a callback can push ticks here. Kite, Angel and
+        # paper take tokens only (no tick feed is wired), so calling them with the callback raised
+        # TypeError and killed this loop at every start. Say so once; prices come by polling instead.
+        subscribe = self._broker.subscribe_ticks
+        try:
+            takes_callback = len(inspect.signature(subscribe).parameters) >= 2
+        except (TypeError, ValueError):
+            takes_callback = True
+        if not takes_callback:
+            _LOG.warning(
+                "tick_ingester_no_tick_feed broker=%s symbols=%d - no tick feed is wired, "
+                "prices come by polling",
+                type(self._broker).__name__,
+                len(symbols),
+            )
+            return
+        await subscribe(symbols, self._on_tick)  # type: ignore[call-arg]
         _LOG.info("tick_ingester_started symbols=%d", len(symbols))
 
     async def stop(self) -> None:

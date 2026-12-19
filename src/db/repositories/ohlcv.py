@@ -44,6 +44,18 @@ class OHLCVRepository:
                 ),
             )
 
+    async def symbols_with_bar(self, symbols: list[str], timeframe: str, ts: datetime) -> set[str]:
+        """Which of `symbols` have the bar starting at `ts` stored."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT symbol FROM ohlcv_candles "
+                "WHERE symbol = ANY($1::text[]) AND timeframe=$2 AND ts=$3",
+                symbols,
+                timeframe,
+                ts,
+            )
+        return {r["symbol"] for r in rows}
+
     async def upsert_candles(
         self, symbol: str, timeframe: str, rows: list[dict[str, Any]], source: str | None = None
     ) -> int:

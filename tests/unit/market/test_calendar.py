@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
+import pytest
 from src.market import calendar as cal
 
 
@@ -43,3 +44,18 @@ def test_missing_file_yields_empty_set(tmp_path) -> None:
 def test_holiday_name_returns_official_name_or_empty() -> None:
     assert cal.holiday_name(date(2026, 10, 2)) == "Mahatma Gandhi Jayanti"
     assert cal.holiday_name(date(2026, 10, 1)) == ""
+
+
+@pytest.mark.parametrize(
+    "today, listed_years, expected",
+    [
+        (date(2026, 12, 14), [2026], None),  # before mid-December: quiet
+        (date(2026, 12, 15), [2026], 2027),
+        (date(2026, 12, 31), [2026, 2027], None),  # dates added: quiet
+        (date(2027, 1, 4), [2026], 2027),  # still missing after New Year
+        (date(2027, 6, 1), [2026, 2027], None),
+    ],
+)
+def test_missing_holiday_year(monkeypatch, today, listed_years, expected):
+    monkeypatch.setattr(cal, "_cache", {date(y, 1, 26) for y in listed_years})
+    assert cal.missing_holiday_year(today) == expected

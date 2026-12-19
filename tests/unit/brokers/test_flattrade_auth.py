@@ -1,7 +1,8 @@
 """Unit tests for src/brokers/adapters/flattrade/auth.py and src/brokers/flattrade_auth.py.
 
-Login is manual-assisted by design (Flattrade terms 2(a)/2(e)): nothing here
-automates auth.flattrade.in. All HTTP goes through injected fakes.
+Two logins: manual (paste the redirect URL) and the TOTP auto login (owner decision
+earlier). All HTTP goes through injected fakes; the browser test drives a local copy of
+the login form, never auth.flattrade.in.
 """
 
 from __future__ import annotations
@@ -9,8 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from src.brokers import flattrade_auth
@@ -30,6 +33,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     # The CLI load_dotenv()s into os.environ; setenv first so monkeypatch restores it.
     for k in ("FLATTRADE_API_KEY", "FLATTRADE_USER_ID", "FLATTRADE_ACCESS_TOKEN"):
         monkeypatch.setenv(k, "")
+    # Never read this machine's real stored secrets: with them a test could log in for real.
+    monkeypatch.setattr(flattrade_auth, "get_machine_secret", lambda name: None, raising=False)
+    monkeypatch.setattr(flattrade_auth.keyring, "get_password", lambda s, u: None)
 
 
 class FakeTransport:
@@ -301,18 +307,7 @@ def test_run_login_without_secret_points_to_setup(
         flattrade_auth.run_login(env)
 
 
-def test_run_setup_stores_secret_in_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
-    stored: dict[tuple[str, str], str] = {}
-    monkeypatch.setattr(
-        flattrade_auth.keyring, "set_password", lambda s, u, p: stored.__setitem__((s, u), p)
-    )
-    monkeypatch.setattr("builtins.input", lambda prompt="": "FZ00000")
-    monkeypatch.setattr(flattrade_auth.getpass, "getpass", lambda prompt="": _SECRET)
-    flattrade_auth.run_setup()
-    assert stored == {("flattrade_api_secret", "FZ00000"): _SECRET}
-
-
-# ── auto_refresh never logs in ────────────────────────────────────────────────
+# ── auto_refresh without stored login credentials never logs in ───────────────
 
 
 def test_auto_refresh_returns_valid_token(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -436,3 +431,342 @@ async def test_exchange_transport_errors_are_typed(
         await auth.exchange_request_code("REQCODE9", _SECRET)
     assert ei.value.ambiguous is ambiguous
     assert _SECRET not in str(ei.value) and "REQCODE9" not in str(ei.value)
+
+
+# ── TOTP auto login ───────────────────────────────────────────────────────────
+
+_PASSWORD = "PASSWORD-0ddba11"
+_TOTP = "JBSWY3DPEHPK3PXP"
+_IST = ZoneInfo("Asia/Kolkata")
+_TUESDAY_0700 = datetime(2026, 10, 13, 7, 0, tzinfo=_IST)
+_EXPIRED_REPLY = {"stat": "Not_Ok", "emsg": "Session Expired : Invalid Session Key"}
+
+
+def _store(monkeypatch: pytest.MonkeyPatch, **secrets: str) -> None:
+    monkeypatch.setattr(flattrade_auth, "get_machine_secret", secrets.get)
+
+
+def _auto_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    fail: str = "",
+    now: datetime = _TUESDAY_0700,
+) -> tuple[Path, list[str]]:
+    """An expired token, stored credentials and a fake browser. `fail` is "" (works),
+    "before_submit" (page never loaded) or "after_submit" (login refused)."""
+    env = _env_file(tmp_path, f"FLATTRADE_ACCESS_TOKEN={_TOKEN}-OLD\n")
+    _patch_auth_factory(
+        monkeypatch,
+        api_response=_EXPIRED_REPLY,
+        exchange_response={"token": _TOKEN, "client": "FZ00000", "stat": "Ok"},
+    )
+    _store(
+        monkeypatch,
+        FLATTRADE_PASSWORD=_PASSWORD,
+        FLATTRADE_TOTP_SECRET=_TOTP,
+        FLATTRADE_API_SECRET=_SECRET,
+    )
+    monkeypatch.setattr(flattrade_auth, "_now", lambda: now)
+    logins: list[str] = []
+
+    async def fake_login(
+        login_url: str, user_id: str, password: str, totp_secret: str, on_submit: Any
+    ) -> str:
+        logins.append(login_url)
+        if fail == "before_submit":
+            raise TimeoutError("page did not load")
+        on_submit()
+        if fail == "after_submit":
+            # Playwright call logs can echo typed values.
+            raise TimeoutError(f'fill("{password}") waiting for redirect')
+        if fail == "refused":
+            raise FlattradeError("Flattrade says: Invalid credentials, please try again")
+        return "CODE1"
+
+    monkeypatch.setattr(flattrade_auth, "_playwright_login", fake_login)
+    return env, logins
+
+
+def test_auto_refresh_logs_in_and_saves_the_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path)
+    assert flattrade_auth.auto_refresh(env) == _TOKEN
+    assert logins == ["https://auth.flattrade.in/?app_key=APIKEY1"]
+    assert _TOKEN in env.read_text("utf-8")
+
+
+def test_a_valid_token_never_opens_the_login_page(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path)
+    _patch_auth_factory(monkeypatch, api_response={"stat": "Ok", "actid": "FZ00000"})
+    assert flattrade_auth.auto_refresh(env) == f"{_TOKEN}-OLD"
+    assert logins == []
+
+
+def _at(monkeypatch: pytest.MonkeyPatch, minutes: int) -> None:
+    monkeypatch.setattr(flattrade_auth, "_now", lambda: _TUESDAY_0700 + timedelta(minutes=minutes))
+
+
+def test_refusals_retry_every_half_hour_then_stop_at_three(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path, fail="refused")
+    for minute in (0, 10, 29, 30, 45, 60, 90, 300):
+        _at(monkeypatch, minute)
+        with pytest.raises(RuntimeError, match=r"python -m src\.brokers\.flattrade_auth") as ei:
+            flattrade_auth.auto_refresh(env)
+        assert not isinstance(ei.value, FlattradeError)  # the token loop alerts on this
+    assert len(logins) == 3  # at 0, 30 and 60 min; then the day is over
+    assert "refused the auto login 3 times" in str(ei.value)
+
+
+def test_an_unanswered_login_retries_at_every_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Found live earlier Flattrade's site was down, the 06:30 login timed out with no
+    # answer, and the old once-a-day rule kept Flattrade dead all session.
+    env, logins = _auto_setup(monkeypatch, tmp_path, fail="after_submit")
+    for minute in range(0, 50, 5):
+        _at(monkeypatch, minute)
+        with pytest.raises(RuntimeError) as ei:
+            flattrade_auth.auto_refresh(env)
+        assert _PASSWORD not in str(ei.value) and _TOTP not in str(ei.value)
+    assert len(logins) == 10  # never counted as a refusal: no lockout risk
+
+
+def test_an_unreadable_marker_of_today_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path)
+    marker = tmp_path / "logs" / "flattrade_login_attempt.txt"
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("2026-10-13 garbage", encoding="utf-8")  # unreadable today = fail closed
+    with pytest.raises(RuntimeError):
+        flattrade_auth.auto_refresh(env)
+    assert logins == []
+
+
+def test_a_page_that_never_loaded_does_not_use_up_the_attempt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path, fail="before_submit")
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            flattrade_auth.auto_refresh(env)
+    assert len(logins) == 2
+
+
+def test_no_auto_login_before_the_broker_has_cleared_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    now = datetime(2026, 10, 13, 5, 59, tzinfo=_IST)  # tokens are cleared 5-6 AM
+    env, logins = _auto_setup(monkeypatch, tmp_path, now=now)
+    with pytest.raises(RuntimeError):
+        flattrade_auth.auto_refresh(env)
+    assert logins == []
+
+
+def test_auto_login_runs_on_a_weekend_like_kite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    saturday = datetime(2026, 10, 17, 7, 0, tzinfo=_IST)
+    env, logins = _auto_setup(monkeypatch, tmp_path, now=saturday)
+    assert flattrade_auth.auto_refresh(env) == _TOKEN
+    assert len(logins) == 1
+
+
+def test_a_successful_login_does_not_use_up_the_day(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path)  # the broker keeps calling it expired
+    assert flattrade_auth.auto_refresh(env) == _TOKEN
+    assert flattrade_auth.auto_refresh(env) == _TOKEN
+    assert len(logins) == 2
+
+
+def test_force_logs_in_despite_a_valid_token_and_the_daily_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    saturday = datetime(2026, 10, 17, 3, 0, tzinfo=_IST)
+    env, logins = _auto_setup(monkeypatch, tmp_path, now=saturday)
+    assert flattrade_auth.auto_refresh(env, force=True) == _TOKEN
+    assert flattrade_auth.auto_refresh(env, force=True) == _TOKEN
+    assert len(logins) == 2
+
+
+def test_api_secret_prefers_machine_store_then_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flattrade_auth.keyring, "get_password", lambda s, u: "from-keyring")
+    assert flattrade_auth._get_api_secret("FZ00000") == "from-keyring"
+    _store(monkeypatch, FLATTRADE_API_SECRET="from-machine")
+    assert flattrade_auth._get_api_secret("FZ00000") == "from-machine"
+
+
+@pytest.mark.parametrize(("typed", "stored_secret"), [(_SECRET, _SECRET), ("", "from-keyring")])
+def test_run_setup_stores_everything_machine_wide(
+    monkeypatch: pytest.MonkeyPatch, typed: str, stored_secret: str
+) -> None:
+    """A blank API secret keeps the one an earlier setup put in the keyring."""
+    stored: dict[str, str] = {}
+    monkeypatch.setattr(flattrade_auth, "set_machine_secret", stored.__setitem__)
+    monkeypatch.setattr(flattrade_auth.keyring, "get_password", lambda s, u: "from-keyring")
+    answers = iter(["FZ00000", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    hidden = iter([typed, _PASSWORD, "jbsw y3dp ehpk 3pxp"])
+    monkeypatch.setattr(flattrade_auth.getpass, "getpass", lambda prompt="": next(hidden))
+    flattrade_auth.run_setup()
+    assert stored == {
+        "FLATTRADE_API_SECRET": stored_secret,
+        "FLATTRADE_PASSWORD": _PASSWORD,
+        "FLATTRADE_TOTP_SECRET": _TOTP,
+    }
+
+
+@pytest.mark.parametrize(
+    ("env_text", "typed", "used"),
+    [
+        ("FLATTRADE_USER_ID=FZ11111\n", "", "FZ11111"),
+        ("FLATTRADE_USER_ID=FZ11111\n", "FZ00000", "FZ00000"),
+        ("#FLATTRADE_USER_ID=FZ11111\n", "FZ00000", "FZ00000"),
+    ],
+)
+def test_run_setup_offers_the_client_id_from_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, env_text: str, typed: str, used: str
+) -> None:
+    """Enter keeps the .env client id; a commented-out line is not offered."""
+    env = tmp_path / ".env"
+    env.write_text(env_text, encoding="utf-8")
+    keyring_users: list[str] = []
+    monkeypatch.setattr(flattrade_auth, "set_machine_secret", lambda name, value: None)
+    monkeypatch.setattr(
+        flattrade_auth.keyring, "get_password", lambda s, u: keyring_users.append(u) or _SECRET
+    )
+    prompts: list[str] = []
+    answers = iter([typed, "y"])
+    monkeypatch.setattr("builtins.input", lambda p="": (prompts.append(p), next(answers))[1])
+    hidden = iter(["", _PASSWORD, _TOTP])
+    monkeypatch.setattr(flattrade_auth.getpass, "getpass", lambda prompt="": next(hidden))
+    flattrade_auth.run_setup(env)
+    assert keyring_users == [used]
+    assert ("FZ11111" in prompts[0]) is not env_text.startswith("#")
+
+
+_FAKE_FORM = """<!doctype html><html><body>
+<input placeholder="User ID"><input type="password" placeholder="Password">
+<input type="password" placeholder="OTP / TOTP">
+<button onclick="go()">Log In</button>
+<script>
+function go() {
+  const v = [...document.querySelectorAll("input")].map(i => i.value);
+  if (v[0] === "FZ00000" && v[1] === "@PASSWORD@" && /^[0-9]{6}$/.test(v[2])) {
+    window.location = "http://127.0.0.1:9/cb?code=abc123&client=FZ00000";
+  }
+}
+</script></body></html>""".replace("@PASSWORD@", _PASSWORD)
+
+
+async def test_playwright_login_fills_the_form_and_captures_the_code(tmp_path: Path) -> None:
+    page = tmp_path / "login.html"
+    page.write_text(_FAKE_FORM, encoding="utf-8")
+    submitted: list[int] = []
+    code = await flattrade_auth._playwright_login(
+        page.as_uri(), "FZ00000", _PASSWORD, _TOTP, lambda: submitted.append(1)
+    )
+    assert code == "abc123"
+    assert submitted == [1]
+
+
+def test_no_login_attempt_without_a_user_id_in_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    env, logins = _auto_setup(monkeypatch, tmp_path)
+    env.write_text("FLATTRADE_API_KEY=APIKEY1\n", encoding="utf-8")
+    monkeypatch.setenv("FLATTRADE_USER_ID", "")
+    with pytest.raises(RuntimeError, match="FLATTRADE_USER_ID"):
+        flattrade_auth.auto_refresh(env, force=True)
+    assert logins == []
+
+
+async def test_playwright_login_waits_for_the_page_to_finish_redrawing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The live page rewrites its URL and redraws the form shortly after first showing it."""
+    monkeypatch.setattr(flattrade_auth, "_BROWSER_TIMEOUT_MS", 5000)
+    redraw = "<script>setTimeout(() => document.querySelectorAll('input')"
+    redraw += ".forEach(i => { i.value = '' }), 300)</script></body>"
+    page = tmp_path / "login.html"
+    page.write_text(_FAKE_FORM.replace("</body>", redraw), encoding="utf-8")
+    code = await flattrade_auth._playwright_login(
+        page.as_uri(), "FZ00000", _PASSWORD, _TOTP, lambda: None
+    )
+    assert code == "abc123"
+
+
+async def test_a_rejected_login_reports_only_what_flattrade_said(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(flattrade_auth, "_BROWSER_TIMEOUT_MS", 3000)
+    reject = "<div>Footer that was always on the page</div><script>function go() {"
+    reject += " const v = document.querySelectorAll('input');"
+    reject += " const d = document.createElement('div');"
+    reject += " d.textContent = 'Invalid Password ' + v[1].value + ' ' + v[2].value"
+    reject += " + ' code=zzz999'; document.body.append(d) }</script></body>"
+    page = tmp_path / "login.html"
+    page.write_text(_FAKE_FORM.replace("</body>", reject), encoding="utf-8")
+    with pytest.raises(flattrade_auth.FlattradeError) as err:
+        await flattrade_auth._playwright_login(
+            page.as_uri(), "FZ00000", _PASSWORD, _TOTP, lambda: None
+        )
+    assert str(err.value) == "Flattrade says: Invalid Password *** *** code=***"
+
+
+def test_the_command_line_shows_only_the_issue(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(**kwargs: Any) -> str:
+        raise RuntimeError("the issue")
+
+    monkeypatch.setattr(flattrade_auth, "auto_refresh", fail)
+    monkeypatch.setattr(flattrade_auth.logger.logger, "disabled", False)
+    monkeypatch.setattr("sys.argv", ["flattrade_auth", "--auto"])
+    with pytest.raises(SystemExit) as err:
+        flattrade_auth._main()
+    assert err.value.code == "the issue"
+
+
+@pytest.mark.parametrize("delay_ms", [0, 700])
+async def test_a_form_wiped_once_by_a_late_redraw_is_filled_again(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, delay_ms: int
+) -> None:
+    """The live page reloads about a second after opening, sometimes after the typing.
+    A click before that reload is lost, so this page only answers a click made after it."""
+    monkeypatch.setattr(flattrade_auth, "_BROWSER_TIMEOUT_MS", 8000)
+    redraw = "<script>const f = document.querySelectorAll('input'); let armed = true;"
+    redraw += "const wipe = () => { f.forEach(i => { i.value = '' }); window.redrawn = true };"
+    redraw += "f[2].oninput = () => { if (armed) { armed = false;"
+    redraw += f" {delay_ms} ? setTimeout(wipe, {delay_ms}) : wipe() }} }};"
+    redraw += "const login = go; go = () => { if (window.redrawn) login() }</script></body>"
+    page = tmp_path / "login.html"
+    page.write_text(_FAKE_FORM.replace("</body>", redraw), encoding="utf-8")
+    submitted: list[int] = []
+    code = await flattrade_auth._playwright_login(
+        page.as_uri(), "FZ00000", _PASSWORD, _TOTP, lambda: submitted.append(1)
+    )
+    assert code == "abc123"
+    assert submitted == [1]
+
+
+async def test_a_form_that_lost_its_values_is_never_submitted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(flattrade_auth, "_BROWSER_TIMEOUT_MS", 5000)
+    wipe = "<script>document.querySelectorAll('input')[2].oninput = () => "
+    wipe += "{ document.querySelectorAll('input')[0].value = '' }</script></body>"
+    page = tmp_path / "login.html"
+    page.write_text(_FAKE_FORM.replace("</body>", wipe), encoding="utf-8")
+    submitted: list[int] = []
+    with pytest.raises(RuntimeError, match="did not keep"):
+        await flattrade_auth._playwright_login(
+            page.as_uri(), "FZ00000", _PASSWORD, _TOTP, lambda: submitted.append(1)
+        )
+    assert submitted == []

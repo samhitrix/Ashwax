@@ -1,21 +1,14 @@
-const MONTHS = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** True when `expiry` is the LAST occurrence of its weekday in its month --
- * NSE index options only ever expire on one weekday, so "does the same
- * weekday one week later fall in the next month" is a complete monthly-vs-
- * weekly test without needing an exchange contract-type flag we don't have. */
-export function isMonthlyExpiry(expiryIso: string): boolean {
-  const d = new Date(`${expiryIso}T00:00:00Z`);
-  if (isNaN(d.getTime())) return false;
-  const nextWeek = new Date(d);
-  nextWeek.setUTCDate(d.getUTCDate() + 7);
-  return nextWeek.getUTCMonth() !== d.getUTCMonth();
+/** 1 -> "1st", 2 -> "2nd", 3 -> "3rd", 11..13 -> "th". */
+function ordinal(n: number): string {
+  const s = n % 100 >= 11 && n % 100 <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' } as Record<number, string>)[n % 10] ?? 'th';
+  return `${n}${s}`;
 }
 
-/** Broker-desk-style contract label -- e.g. "NIFTY SEP 22900 PE" for the
- * monthly contract, "NIFTY 22SEP 22900 PE" for a weekly one. Built from the
- * position's own underlying/expiry + the leg's strike/type, not by parsing
- * the raw Kite tradingsymbol. */
+/** Contract label used across the dashboard -- e.g. "SENSEX 10th Dec 83900 CE". Built from the
+ * position's own underlying/expiry + the leg's strike/type, not by parsing the raw Kite
+ * tradingsymbol. The expiry day is always shown, weekly or monthly. */
 export function legLabel(
   underlying: string,
   expiry: string,
@@ -24,9 +17,7 @@ export function legLabel(
   const root = underlying.split(':').pop() ?? underlying;
   const d = new Date(`${expiry}T00:00:00Z`);
   if (isNaN(d.getTime())) return [root, leg.strike, leg.instrumentType].filter(Boolean).join(' ');
-  const mon = MONTHS[d.getUTCMonth()];
-  const monthPart = isMonthlyExpiry(expiry) ? mon : `${String(d.getUTCDate()).padStart(2, '0')}${mon}`;
-  return [root, monthPart, leg.strike, leg.instrumentType].filter(Boolean).join(' ');
+  return [root, ordinal(d.getUTCDate()), MONTHS[d.getUTCMonth()], leg.strike, leg.instrumentType].filter(Boolean).join(' ');
 }
 
 export function fmtTime(iso: string): string {

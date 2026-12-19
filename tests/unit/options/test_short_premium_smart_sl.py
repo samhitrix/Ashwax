@@ -213,22 +213,20 @@ async def test_cap_closes_instantly_even_with_confirm_window() -> None:
 
 
 # --- leg telemetry (generic switch, research data only) -----------------------------------------
-class _Lvl:
-    def __init__(self, price: float) -> None:
-        self.price = price
-
-
-class _Depth:
-    bids = [_Lvl(48.9)]
-    asks = [_Lvl(49.4)]
+class _Q:
+    def __init__(self, ltp: float, bid: float, ask: float) -> None:
+        self.ltp, self.bid, self.ask = ltp, bid, ask
 
 
 class _FakeBroker:
-    async def get_ltp(self, symbols):  # type: ignore[no-untyped-def]
-        return {s: 25000.0 for s in symbols}
+    """One batched quote call for every leg + the spot (earlier: per-leg depth calls timed out)."""
 
-    async def get_depth(self, symbol):  # type: ignore[no-untyped-def]
-        return _Depth()
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_option_quotes(self, symbols):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        return {s: _Q(25000.0, 0, 0) if ":" in s else _Q(49.0, 48.9, 49.4) for s in symbols}
 
 
 async def test_telemetry_writes_spot_bid_ask_and_arm_state(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -237,7 +235,9 @@ async def test_telemetry_writes_spot_bid_ask_and_arm_state(tmp_path, monkeypatch
     pos = _open(desk)
     pos.meta["smart_sl"] = {"armed": {"SC": "x"}, "hard_armed": {}}
     cfg = st.parse_cfg({**_SMART, "leg_telemetry": True})
-    await st._log_telemetry(_FakeBroker(), "t", [pos], {"SC": 49.5, "SP": 35.0}, _at(0), cfg)
+    broker = _FakeBroker()
+    await st._log_telemetry(broker, "t", [pos], {"SC": 49.5, "SP": 35.0}, _at(0), cfg)
+    assert broker.calls == 1
     lines = (tmp_path / "2026-10-12.csv").read_text().splitlines()
     assert lines[0].startswith("ts,strategy,position_id,leg") and len(lines) == 3
     sc = next(row.split(",") for row in lines[1:] if ",SC," in row)
@@ -248,7 +248,7 @@ async def test_telemetry_failure_never_raises(tmp_path, monkeypatch) -> None:  #
     monkeypatch.setattr(st, "_TELEMETRY_DIR", tmp_path)
 
     class _Boom:
-        async def get_ltp(self, symbols):  # type: ignore[no-untyped-def]
+        async def get_option_quotes(self, symbols):  # type: ignore[no-untyped-def]
             raise RuntimeError("down")
 
     desk, _ = _new_desk()

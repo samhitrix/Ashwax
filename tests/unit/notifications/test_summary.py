@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 from src.notifications.summary import (
+    booked_today_items,
     build_eod_stats,
     build_options_snapshot,
     build_position_snapshot,
-    realized_pnl_today_by_mode,
 )
+
+
+async def realized_pnl_today_by_mode(
+    trade_repo: object, date_str: str, options_repo: object = None
+) -> dict[bool, float]:
+    """Per-mode total of everything booked that day."""
+    out: dict[bool, float] = {}
+    for mode in (True, False):
+        items = await booked_today_items(trade_repo, date_str, options_repo, mode)
+        out[mode] = sum(sum(v.values()) for v in items.values())
+    return out
 
 
 @dataclass
@@ -78,7 +89,7 @@ async def test_build_position_snapshot_empty_when_flat() -> None:
     assert rows == []
 
 
-async def test_build_position_snapshot_ltp_failure_falls_back_to_fill_price() -> None:
+async def test_build_position_snapshot_ltp_failure_marks_price_missing() -> None:
     class _BrokenBroker:
         async def get_ltp(self, symbols: list[str]) -> dict[str, float]:
             raise ConnectionError("broker down")
@@ -90,8 +101,9 @@ async def test_build_position_snapshot_ltp_failure_falls_back_to_fill_price() ->
         },
     }
     rows = await build_position_snapshot(stacks)  # must not raise
-    assert rows[0]["ltp"] == 100.0  # fell back to fill_price
-    assert rows[0]["unrealized_pnl"] == 0.0
+    # Unknown, not 0: the entry-price fallback showed a fake flat ₹0 all day.
+    assert rows[0]["ltp"] is None
+    assert rows[0]["unrealized_pnl"] is None
 
 
 class _Row(dict):
@@ -315,7 +327,7 @@ async def test_build_options_snapshot_returns_one_row_per_leg() -> None:
     assert short_leg["unrealized_pnl"] == pytest.approx((78.225 - 126.6) * 25)
 
 
-async def test_build_options_snapshot_ltp_failure_falls_back_to_entry_premium() -> None:
+async def test_build_options_snapshot_ltp_failure_marks_price_missing() -> None:
     pos = _open_position(
         "OPT-2", "NSE:BANKNIFTY", income_legs=[_leg("BANKNIFTY52000PE", "SELL", 50.0)]
     )
@@ -327,7 +339,8 @@ async def test_build_options_snapshot_ltp_failure_falls_back_to_entry_premium() 
 
     rows = await build_options_snapshot(desk, _BrokenBroker())
     assert len(rows) == 1
-    assert rows[0]["unrealized_pnl"] == 0.0  # current == premium -> flat, not a crash
+    assert rows[0]["ltp"] is None  # unknown, not the entry premium
+    assert rows[0]["unrealized_pnl"] is None
 
 
 async def test_build_options_snapshot_live_desk_reports_is_paper_false() -> None:
@@ -420,8 +433,8 @@ async def test_a_leg_closed_inside_a_still_open_position_is_booked_realised_pnl(
         async def closed_positions_on(self, day, *, is_paper):  # type: ignore[no-untyped-def]
             return [{"underlying": "NIFTY", "realized_pnl": 500.0}] if is_paper else []
 
-        async def closed_legs_pnl_on(self, day, *, is_paper):  # type: ignore[no-untyped-def]
-            return -1560.0 if is_paper else 0.0
+        async def closed_legs_pnl_by_strategy_on(self, day, *, is_paper):  # type: ignore[no-untyped-def]
+            return {"sp": -1560.0} if is_paper else {}
 
     repo = _FakeTradeRepo([], [_mk_row("TCS", 100.0, 100.0, "2026-09-15")])
     out = await realized_pnl_today_by_mode(repo, "2026-09-15", _OptionsRepo())
@@ -434,7 +447,7 @@ async def test_open_legs_booked_failure_never_breaks_the_update() -> None:
         async def closed_positions_on(self, day, *, is_paper):  # type: ignore[no-untyped-def]
             return []
 
-        async def closed_legs_pnl_on(self, day, *, is_paper):  # type: ignore[no-untyped-def]
+        async def closed_legs_pnl_by_strategy_on(self, day, *, is_paper):  # type: ignore[no-untyped-def]
             raise ConnectionError("db down")
 
     out = await realized_pnl_today_by_mode(
@@ -445,7 +458,10 @@ async def test_open_legs_booked_failure_never_breaks_the_update() -> None:
 
 # ── market_holiday_loop: the one message on a weekday NSE holiday ──────────────
 def _run_holiday_loop(
-    monkeypatch: pytest.MonkeyPatch, when: datetime, already: bool = False
+    monkeypatch: pytest.MonkeyPatch,
+    when: datetime,
+    already: bool = False,
+    changes: dict[str, list[object]] | None = None,
 ) -> list[dict[str, object]]:
     import asyncio
 
@@ -462,7 +478,11 @@ def _run_holiday_loop(
     async def _already(key: str) -> bool:
         return already
 
+    async def _sync(today: date) -> dict[str, list[object]] | None:
+        return changes
+
     monkeypatch.setattr(summary, "datetime", _Clock)
+    monkeypatch.setattr(summary, "sync_holidays", _sync)
     monkeypatch.setattr(summary, "get_notifier", lambda: object())
     monkeypatch.setattr(summary, "already_sent", _already)
     monkeypatch.setattr(
@@ -528,8 +548,6 @@ class _FakeOptionsRepo:
 
 async def test_options_only_day_is_counted_in_eod_and_realized() -> None:
     """earlier: +1995.50 options profit, zero equity closes, was reported as 0."""
-    from src.notifications.summary import realized_pnl_today_by_mode
-
     opts = _FakeOptionsRepo([{"underlying": "NSE:NIFTY", "realized_pnl": 1995.5}])
     stats = await build_eod_stats(_FakeTradeRepo([], []), "2026-10-05", opts)
     assert stats["trade_count"] == 1 and stats["wins"] == 1
@@ -619,3 +637,92 @@ async def test_position_update_includes_a_live_mis_position() -> None:
     assert rows[0]["symbol"] == "ABCSTOCK"
     assert rows[0]["is_paper"] is False
     assert rows[0]["current_sl"] == 490.0
+
+
+async def test_booked_today_counts_only_what_was_sold_today() -> None:
+    day = date(2026, 9, 15)
+
+    class _Repo(_FakeTradeRepo):
+        async def partial_exits(self, trade_ids, on, *, is_paper):  # type: ignore[no-untyped-def]
+            def part(tid, symbol, pnl, when):  # type: ignore[no-untyped-def]
+                return {
+                    "trade_id": tid,
+                    "symbol": symbol,
+                    "segment": "SWING",
+                    "pnl": pnl,
+                    "day": when,
+                }
+
+            return [
+                part("T1", "AAA", 500.0, date(2026, 9, 10)),  # earlier part of a trade closed today
+                part("T1", "AAA", 100.0, day),  # already inside T1's whole-trade P&L
+                part("T9", "NSE:OPEN", 70.0, day),  # part-sale on a still-open trade
+            ]
+
+    rows = [
+        {
+            **_mk_row("NSE:AAA", 800.0, 100.0, "2026-09-15"),
+            "product": "CNC",
+            "agent_trade_id": "T1",
+        },
+        {**_mk_row("BBB", -150.0, 100.0, "2026-09-15"), "product": "MIS", "agent_trade_id": "T2"},
+    ]
+    opts = _FakeOptionsRepo(
+        [{"strategy_type": "condor", "realized_pnl": -400.0, "earlier_legs_pnl": -100.0}]
+    )
+    repo = _Repo([], rows)
+
+    items = await booked_today_items(repo, "2026-09-15", opts, True)
+    stats = await build_eod_stats(repo, "2026-09-15", opts, is_paper=True)
+
+    assert items == {
+        "SWING": {"OPEN": 70.0, "AAA": 300.0},
+        "INTRADAY": {"BBB": -150.0},
+        "OPTIONS": {"condor": -300.0},
+    }
+    assert stats["booked_items"] == items
+    assert stats["net_pnl"] == -80.0
+
+
+# ── same loop: warn while next year's holiday list is missing ─────────────────
+def _only_2026_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.market import calendar
+
+    monkeypatch.setattr(calendar, "_cache", {date(2026, 1, 26)})
+
+
+def test_missing_next_year_holiday_list_warns_on_a_trading_day(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.notifications.events import EventKind
+
+    _only_2026_listed(monkeypatch)
+    sent = _run_holiday_loop(monkeypatch, datetime(2026, 12, 15, 8, 5, tzinfo=_IST_TZ))
+    assert [(m["kind"], m["year"], m["dedupe_key"]) for m in sent] == [
+        (EventKind.HOLIDAY_LIST_MISSING, 2027, "holiday_list:2026-12-15")
+    ]
+
+
+def test_holiday_list_warning_is_quiet_on_weekends_and_before_notice_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _only_2026_listed(monkeypatch)
+    assert _run_holiday_loop(monkeypatch, datetime(2026, 12, 19, 9, 0, tzinfo=_IST_TZ)) == []  # Sat
+    assert _run_holiday_loop(monkeypatch, datetime(2026, 12, 15, 6, 0, tzinfo=_IST_TZ)) == []
+
+
+def test_holidays_added_from_nse_are_announced(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src.notifications.events import EventKind, NotificationEvent
+    from src.notifications.formatter import format_event
+
+    changes = {"added": [(date(2027, 1, 26), "Test Day")], "not_on_nse": []}
+    sent = _run_holiday_loop(
+        monkeypatch, datetime(2026, 10, 1, 8, 5, tzinfo=_IST_TZ), changes=changes
+    )
+    assert [m["kind"] for m in sent] == [EventKind.HOLIDAY_LIST_UPDATED]
+    text = format_event(
+        NotificationEvent(
+            kind=EventKind.HOLIDAY_LIST_UPDATED, is_paper=True, payload={"added": sent[0]["added"]}
+        )
+    )
+    assert "Tue 26 Jan 2027" in text and "Test Day" in text

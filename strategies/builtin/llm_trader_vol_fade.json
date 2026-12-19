@@ -1,0 +1,57 @@
+{
+  "_options": {
+    "_note": "Details removed from the public copy.",
+    "_source": "Details removed from the public copy."
+  },
+  "meta": {
+    "name": "llm_trader_vol_fade",
+    "display_name": "LLM Trader - Vol Fade 11:30",
+    "version": "1.0",
+    "product": "MIS",
+    "direction": "SHORT",
+    "timeframe": "5MIN"
+  },
+  "universe_filter": {
+    "min_price": 50,
+    "min_adv_crores": 10,
+    "exchanges": [
+      "NSE"
+    ],
+    "index_filter": null
+  },
+  "entry_conditions": {
+    "logic": "AND",
+    "conditions": [
+      {
+        "name": "inert_never_fires",
+        "type": "INDICATOR",
+        "indicator": "RSI",
+        "period": 14,
+        "condition": "value_between",
+        "min": 1000,
+        "max": 2000
+      }
+    ]
+  },
+  "stop_loss": {
+    "method": "atr_based",
+    "atr_period": 14,
+    "atr_multiplier": 3.0,
+    "max_sl_pct": 10.0
+  },
+  "target": {
+    "method": "risk_reward",
+    "ratio": 2.0
+  },
+  "exit_conditions": {
+    "breakeven_at_r": 99.0,
+    "reversal_exit": false,
+    "time_stop_days": 0
+  },
+  "intraday": {
+    "range_window": "0915-0920",
+    "entry_window": "0930-1430",
+    "exit_window": "1510-1514",
+    "timezone": "Asia/Kolkata"
+  }
+}

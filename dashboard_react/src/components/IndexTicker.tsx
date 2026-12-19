@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useMarketClock } from '../hooks/useMarketClock';
 import { cn } from '../utils/cn';
 
 const API_BASE = '';
@@ -34,7 +35,7 @@ interface TickerRow {
   delayed: boolean;
 }
 
-/** NSE/BSE cash session, Mon-Fri 09:15-15:30 IST. Holidays are not modelled (dot only). */
+/** Fallback only, used when /api/market_clock is unreachable: Mon-Fri 09:15-15:30 IST, no holidays. */
 function indiaMarketOpen(now = new Date()): boolean {
   const ist = new Date(now.getTime() + (now.getTimezoneOffset() + 330) * 60000);
   const day = ist.getDay();
@@ -203,7 +204,9 @@ export function IndexTicker() {
     };
   }, []);
 
-  const rows = [...india, ...world];
+  // Indian dots follow the server clock (holiday list + configured hours).
+  const clock = useMarketClock();
+  const rows = [...india.map((r) => (clock ? { ...r, open: clock.equity_open } : r)), ...world];
   const rowCount = rows.length;
 
   // Constant pixel speed: duration follows the width of one copy of the strip.

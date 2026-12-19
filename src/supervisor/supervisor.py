@@ -710,12 +710,13 @@ class Supervisor:
         try:
             await self._sv_repo.open_incident(
                 dedup_key=result.invariant_id,
+                invariant_id=result.invariant_id,
                 severity=result.severity.value,
-                title=result.invariant_id,
-                details=result.message,
+                message=result.message,
+                remediation_hint=result.remediation_hint or "",
             )
         except Exception as exc:
-            _LOG.debug("persist_incident_failed err=%s", exc)
+            _LOG.warning("persist_incident_failed err=%s", exc)
 
     def _handle_critical(self, result: InvariantResult) -> None:
         self._incidents.append(result)
@@ -732,7 +733,9 @@ class Supervisor:
         # raise_alert() flushes alerts.json itself via AlertManager.on_change.
         _already_active = any(a.source == result.invariant_id for a in self._alert_manager.active())
         if not _already_active:
-            self._alert_manager.raise_alert(tier, result.message, source=result.invariant_id)
+            self._alert_manager.raise_alert(
+                tier, result.message, source=result.invariant_id, display={"mode": "SYSTEM"}
+            )
         if self._sv_repo is not None:
             asyncio.create_task(self._persist_incident(result))
         if result.invariant_id == "INV_C2":

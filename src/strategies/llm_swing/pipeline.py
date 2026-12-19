@@ -280,6 +280,51 @@ def exclude_recent_exits(
     return {c for c in candidates if c not in dropped}, dropped
 
 
+def swing_run_decision(replied: bool, traded: bool, outcome_reasons: list[str]) -> str:
+    """The day's journal verdict from what actually happened to each pick.
+
+    "all_blocked" used to cover every non-fill, so earlier read as blocked although
+    their resting entry orders filled minutes later -- and that label is fed back to the model
+    as its own memory. Only llm_failed/unusable_reply are read by code (has_run_today)."""
+    if not replied:
+        return "llm_failed"
+    if traded:
+        return "traded"
+    if not outcome_reasons:
+        return "no_trade_today"
+    if "not_filled" in outcome_reasons:
+        return "resting"  # an entry order is working; it may still fill
+    if all(r == "already_held" for r in outcome_reasons):
+        return "all_already_held"
+    return "all_blocked"
+
+
+def market_breadth_above_sma(
+    prices: Any, window: int = 200, min_symbols: int = 100
+) -> float | None:
+    """Fraction (0-1) of symbols whose last close is above their `window`-day simple average.
+
+    Only symbols with a full window of closes count. None when fewer than `min_symbols`
+    qualify -- too thin a sample to call the market's health, and callers fail closed on None.
+    Same measure as the earlier E4 replay (a research script)."""
+    if prices is None or len(prices) < window:
+        return None
+    tail = prices.iloc[-window:]
+    full = tail.notna().all()
+    if int(full.sum()) < min_symbols:
+        return None
+    tail = tail.loc[:, full]
+    return float((tail.iloc[-1] > tail.mean()).mean())
+
+
+def swing_breadth_blocked(min_pct: Any, breadth: float | None) -> bool:
+    """True when llm_swing.min_breadth_pct is set and breadth is below it OR unknown (fail closed).
+    Unset/None = gate off."""
+    if min_pct is None:
+        return False
+    return breadth is None or breadth * 100.0 < float(min_pct)
+
+
 def _build_memory_summary(recent_runs: list[Any], limit: int) -> str:
     """Compact text summary of recent journal rows for the prompt — what the agent
     decided and how many candidates it proposed each day. Trade outcomes are a

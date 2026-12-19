@@ -83,9 +83,17 @@ crm = CentralRiskManager()
 # ── G7 exposure cap (operator.json capital.max_total_exposure_rupees) ───────────
 
 
-def test_g7_blocks_when_exposure_cap_exceeded() -> None:
+def test_g7_shrinks_to_the_exposure_room_left() -> None:
     ctx = _ctx(max_total_exposure_rupees=100_000.0, open_exposure_rupees=95_000.0)
-    res = crm._g7_portfolio_margin(_sig(entry_price=1000.0), ctx, qty=10)  # +10_000 → 105k
+    res = crm._g7_portfolio_margin(_sig(entry_price=1000.0), ctx, qty=10)  # room 5_000
+    assert res.decision is GateDecision.MODIFY
+    assert res.modified_quantity == 5
+    assert "Exposure" in res.reason
+
+
+def test_g7_blocks_when_not_one_share_fits_the_exposure_cap() -> None:
+    ctx = _ctx(max_total_exposure_rupees=100_000.0, open_exposure_rupees=99_500.0)
+    res = crm._g7_portfolio_margin(_sig(entry_price=1000.0), ctx, qty=10)
     assert res.decision is GateDecision.BLOCK
     assert "Exposure" in res.reason
 
@@ -699,8 +707,8 @@ def test_g7_hosted_strategy_bypasses_options_open_cap_even_when_desk_is_maxed() 
         assert decision.approved is True, name
 
 
-def test_g7_hosted_strategy_still_blocked_by_other_real_gates() -> None:
-    # The exemption is specifically the open-position COUNT -- not a blanket bypass.
+def test_g7_exposure_cap_no_longer_refuses_the_same_day_expiry_strategy() -> None:
+    # earlier operator rule: same-day options are never refused by a budget/exposure cap.
     ctx = _ctx(max_total_exposure_rupees=100.0)
     decision = crm.evaluate(
         _sig(
@@ -710,7 +718,7 @@ def test_g7_hosted_strategy_still_blocked_by_other_real_gates() -> None:
         ),
         ctx,
     )
-    assert decision.approved is False
+    assert decision.approved is True
 
 
 def test_g7_options_intraday_short_premium_is_uncapped_but_other_hosted_strategies_are_not() -> (
@@ -744,25 +752,52 @@ def test_g7_options_intraday_short_premium_is_uncapped_but_other_hosted_strategi
         ctx,
     )
     assert ok2.approved is True  # the second instance is uncapped the same way
-    blocked = crm.evaluate(
+    # earlier: the expiry-day strategy is same-day too -- its count/exposure caps no longer refuse it.
+    ok3 = crm.evaluate(
         _sig(asset_class="options", strategy_name="options_expiry_day", entry_price=1000.0), ctx
     )
-    assert blocked.approved is False and blocked.blocking_gate == "G7"
+    assert ok3.approved is True
 
 
-def test_options_intraday_short_premium_still_faces_the_real_breakers() -> None:
-    # The exemption is G7's count/exposure caps only -- the options daily-loss cap (G1) and the
-    # consecutive-loss breaker (G2) still stop it.
+def _sp(**kw: object) -> CRMSignal:
+    return _sig(asset_class="options", strategy_name="options_intraday_short_premium", **kw)
+
+
+@pytest.mark.parametrize(
+    "ctx_kw",
+    [
+        {"options_daily_loss_so_far": 10_000.0, "max_options_daily_loss": 10_000.0},
+        {"consecutive_losses": 5, "max_consecutive_losses": 3},
+        {"halt_trading_weeks": True, "segment_paper_mode": {"options": False}},  # live-only halt
+        {"drawdown_pct": 50.0},
+    ],
+)
+def test_loss_gates_cut_a_same_day_option_to_two_lots_instead_of_refusing(ctx_kw) -> None:  # type: ignore[no-untyped-def]
+    # Operator rule earlier: never refused by budget, risk still kept -> the gate cuts size to 2 lots.
+    d = crm.evaluate(_sp(intended_quantity=5, risk_rupees=5_000.0), _ctx(**ctx_kw))
+    assert d.approved is True and d.final_quantity == 2
+
+
+def test_loss_gates_still_block_a_multi_day_desk_structure() -> None:
     ctx = _ctx(options_daily_loss_so_far=10_000.0, max_options_daily_loss=10_000.0)
-    d = crm.evaluate(
-        _sig(asset_class="options", strategy_name="options_intraday_short_premium"), ctx
-    )
+    d = crm.evaluate(_sig(asset_class="options", strategy_name="options_seller_desk_v3"), ctx)
     assert d.approved is False and d.blocking_gate == "G1"
-    d = crm.evaluate(
-        _sig(asset_class="options", strategy_name="options_intraday_short_premium"),
-        _ctx(consecutive_losses=5, max_consecutive_losses=3),
+
+
+def test_g8_cap_fits_a_same_day_options_trade_planned_risk() -> None:
+    ctx = _ctx(max_options_structure_loss_per_trade=10_000.0)
+    d = crm.evaluate(_sp(intended_quantity=2, risk_rupees=28_600.0), ctx)
+    assert d.approved is True and d.final_quantity == 2
+    desk = crm.evaluate(
+        _sig(
+            asset_class="options",
+            strategy_name="options_seller_desk_v3",
+            intended_quantity=2,
+            risk_rupees=28_600.0,
+        ),
+        ctx,
     )
-    assert d.approved is False and d.blocking_gate == "G2"
+    assert desk.final_quantity < 2 or desk.approved is False
 
 
 def test_g7_swing_signal_unaffected_by_options_resolution_change() -> None:
@@ -1055,8 +1090,16 @@ def test_g4_regime_phase_attempts_disabled_when_max_zero() -> None:
     assert res.decision is GateDecision.PASS
 
 
-def test_g7_portfolio_open_risk_cap_blocks() -> None:
+def test_g7_portfolio_open_risk_cap_shrinks_to_the_room_left() -> None:
     ctx = _ctx(max_portfolio_risk_pct=1.0, open_risk_rupees=1_900.0)  # cap = 2_000
+    res = crm._g7_portfolio_margin(_sig(risk_rupees=500.0), ctx, qty=10)  # Rs50/share, room 100
+    assert res.decision is GateDecision.MODIFY
+    assert res.modified_quantity == 2
+    assert "open risk" in res.reason
+
+
+def test_g7_portfolio_open_risk_cap_blocks_when_nothing_fits() -> None:
+    ctx = _ctx(max_portfolio_risk_pct=1.0, open_risk_rupees=1_990.0)  # room 10 < Rs50/share
     res = crm._g7_portfolio_margin(_sig(risk_rupees=500.0), ctx, qty=10)
     assert res.decision is GateDecision.BLOCK
     assert "open risk" in res.reason
@@ -1085,7 +1128,7 @@ def test_g7_portfolio_open_risk_uses_own_mode_only() -> None:
     assert res.decision is GateDecision.PASS
 
 
-def test_g7_intraday_open_risk_cap_blocks_intraday_only() -> None:
+def test_g7_intraday_open_risk_cap_shrinks_intraday_only() -> None:
     # cap = 0.40% of 1_000_000 = 4_000; 2_100 open + 2_000 new = 4_100 > cap.
     ctx = _ctx(
         total_capital=1_000_000.0,
@@ -1093,7 +1136,8 @@ def test_g7_intraday_open_risk_cap_blocks_intraday_only() -> None:
         mode_open_risk_rupees={"paper:intraday": 2_100.0},
     )
     res = crm._g7_portfolio_margin(_sig(risk_rupees=2_000.0, engine="intraday"), ctx, qty=10)
-    assert res.decision is GateDecision.BLOCK
+    assert res.decision is GateDecision.MODIFY
+    assert res.modified_quantity == 9  # room 1_900 at Rs200/share
     assert "Intraday open risk" in res.reason
     swing = crm._g7_portfolio_margin(_sig(risk_rupees=2_000.0, engine="swing"), ctx, qty=10)
     assert swing.decision is GateDecision.PASS
@@ -1102,24 +1146,74 @@ def test_g7_intraday_open_risk_cap_blocks_intraday_only() -> None:
 def test_g7_sector_exposure_cap_blocks() -> None:
     ctx = _ctx(
         max_sector_exposure_pct=5.0,  # cap = 10_000 on 200_000 capital
-        sector_open_exposure_rupees={"IT": 9_500.0},
+        mode_sector_exposure_rupees={"paper:swing:IT": 9_500.0},
     )
     res = crm._g7_portfolio_margin(
-        _sig(entry_price=1000.0, sector="IT"), ctx, qty=10
+        _sig(entry_price=1000.0, sector="IT", engine="swing"), ctx, qty=10
     )  # +10_000 → 19_500 > 10_000
     assert res.decision is GateDecision.BLOCK
     assert "IT" in res.reason
 
 
+def test_g7_the_tightest_cap_sets_the_quantity_and_it_reaches_the_decision() -> None:
+    ctx = _ctx(
+        max_total_exposure_rupees=100_000.0,
+        open_exposure_rupees=95_000.0,  # room for 5 shares
+        max_swing_shared_risk=1_000.0,
+        mode_open_risk_rupees={"paper:swing": 850.0},  # room for 3 shares at Rs50
+    )
+    res = crm._g7_portfolio_margin(
+        _sig(entry_price=1000.0, risk_rupees=500.0, engine="swing"), ctx, qty=10
+    )
+    assert res.decision is GateDecision.MODIFY
+    assert res.modified_quantity == 3
+    assert "Swing open risk" in res.reason
+
+
+def test_g7_risk_is_measured_on_the_quantity_still_wanted() -> None:
+    # an earlier gate already halved 10 -> 5: 5 x Rs50 fits the 300 of room
+    ctx = _ctx(max_portfolio_risk_pct=1.0, open_risk_rupees=1_700.0)
+    res = crm._g7_portfolio_margin(_sig(risk_rupees=500.0), ctx, qty=5)
+    assert res.decision is GateDecision.PASS
+
+
 def test_g7_sector_exposure_cap_passes_within_budget() -> None:
-    ctx = _ctx(max_sector_exposure_pct=5.0, sector_open_exposure_rupees={"IT": 1_000.0})
-    res = crm._g7_portfolio_margin(_sig(entry_price=1000.0, sector="IT"), ctx, qty=1)
+    ctx = _ctx(max_sector_exposure_pct=5.0, mode_sector_exposure_rupees={"paper:swing:IT": 1_000.0})
+    res = crm._g7_portfolio_margin(
+        _sig(entry_price=1000.0, sector="IT", engine="swing"), ctx, qty=1
+    )
     assert res.decision is GateDecision.PASS
 
 
 def test_g7_sector_exposure_cap_disabled_when_zero() -> None:
-    ctx = _ctx(max_sector_exposure_pct=0.0, sector_open_exposure_rupees={"IT": 9_999_999.0})
-    res = crm._g7_portfolio_margin(_sig(entry_price=1000.0, sector="IT"), ctx, qty=10)
+    ctx = _ctx(
+        max_sector_exposure_pct=0.0, mode_sector_exposure_rupees={"paper:swing:IT": 9_999_999.0}
+    )
+    res = crm._g7_portfolio_margin(
+        _sig(entry_price=1000.0, sector="IT", engine="swing"), ctx, qty=10
+    )
+    assert res.decision is GateDecision.PASS
+
+
+def test_g7_sector_cap_paper_book_never_blocks_a_live_entry() -> None:
+    ctx = _ctx(
+        max_sector_exposure_pct=5.0,
+        mode_sector_exposure_rupees={"paper:swing:IT": 9_999_999.0},
+        segment_paper_mode={"swing": False},
+    )
+    res = crm._g7_portfolio_margin(
+        _sig(entry_price=1000.0, sector="IT", engine="swing"), ctx, qty=1
+    )
+    assert res.decision is GateDecision.PASS
+
+
+def test_g7_sector_cap_does_not_apply_to_intraday() -> None:
+    ctx = _ctx(
+        max_sector_exposure_pct=5.0, mode_sector_exposure_rupees={"paper:swing:IT": 9_999_999.0}
+    )
+    res = crm._g7_portfolio_margin(
+        _sig(entry_price=1000.0, sector="IT", engine="intraday"), ctx, qty=1
+    )
     assert res.decision is GateDecision.PASS
 
 
@@ -1324,11 +1418,12 @@ def test_g8_intraday_uses_its_own_per_trade_rupee_cap_when_set() -> None:
     assert roomy.final_quantity == 10
 
 
-def test_g7_swing_open_risk_ceiling_blocks_when_breached() -> None:
+def test_g7_swing_open_risk_ceiling_shrinks_when_breached() -> None:
     sig = _sig(engine="swing", risk_rupees=15_000.0)
     ctx = _ctx(max_swing_shared_risk=20_000.0, mode_open_risk_rupees={"paper:swing": 10_000.0})
     res = crm._g7_portfolio_margin(sig, ctx, qty=sig.intended_quantity)
-    assert res.decision == GateDecision.BLOCK
+    assert res.decision == GateDecision.MODIFY
+    assert res.modified_quantity == 6  # room 10_000 at Rs1_500/share
     assert "Swing open risk" in res.reason
 
 
@@ -1349,7 +1444,8 @@ def test_g7_intraday_new_rupee_field_takes_priority_over_legacy_pct() -> None:
         mode_open_risk_rupees={"paper:intraday": 2_000.0},
     )
     res = crm._g7_portfolio_margin(sig, ctx, qty=sig.intended_quantity)
-    assert res.decision == GateDecision.BLOCK
+    assert res.decision == GateDecision.MODIFY
+    assert res.modified_quantity == 4  # room 2_000 at Rs500/share, not the huge legacy pct room
 
 
 def test_g1_intraday_daily_cap_blocks_per_mode_swing_unaffected() -> None:

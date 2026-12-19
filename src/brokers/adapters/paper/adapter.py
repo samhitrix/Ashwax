@@ -141,7 +141,12 @@ class PaperAdapter(BrokerInterface):
         return is_trading_day(now.date()) and sessions.is_regular_session(now, market)
 
     def _next_order_id(self) -> str:
-        return f"{_ORDER_ID_PREFIX}-{next(_COUNTER):06d}"
+        # The counter restarts with the process; skip ids held by an order restored
+        # via restore_resting_order() so a new order can never overwrite it.
+        while True:
+            order_id = f"{_ORDER_ID_PREFIX}-{next(_COUNTER):06d}"
+            if order_id not in self._orders:
+                return order_id
 
     def _next_gtt_id(self) -> str:
         return f"PAPER-GTT-{next(_COUNTER):06d}"
@@ -289,7 +294,11 @@ class PaperAdapter(BrokerInterface):
 
     async def place_order(self, order: OrderRequest) -> str:
         now = datetime.now(_IST)
-        if self._enforce_order_windows and sessions.order_variety_at(now) == sessions.CLOSED:
+        _market = "nse_fo" if order.exchange.upper() in ("NFO", "BFO") else "nse_equity"
+        if (
+            self._enforce_order_windows
+            and sessions.order_variety_at(now, _market) == sessions.CLOSED
+        ):
             raise OrderWindowClosed(
                 f"no order window open at {now:%H:%M} IST (see config/market_hours.json)"
             )
@@ -356,6 +365,52 @@ class PaperAdapter(BrokerInterface):
         )
         self._requests[order_id] = order
         return order_id
+
+    def restore_resting_order(
+        self, order_id: str, order: OrderRequest, placed_at: datetime | None
+    ) -> bool:
+        """Re-register a resting (unfilled) order after a restart.
+
+        The simulated order book is in-memory, so an overnight AMO the DB still holds
+        as SUBMITTED is unknown here after a restart and could never fill. This puts it
+        back as OPEN under its original id; get_order_status() then fills it against
+        live LTP like any resting order.
+
+        Args:
+            order_id: The order's original paper broker id (from the DB row).
+            order: The original order request.
+            placed_at: When the order was first placed.
+
+        Returns:
+            True if restored, False if the id is already in the book.
+        """
+        if order_id in self._orders:
+            return False
+        self._fills[order_id] = []
+        self._orders[order_id] = Order(
+            broker_order_id=order_id,
+            symbol=order.symbol,
+            direction=order.direction,
+            quantity=order.quantity,
+            filled_quantity=0,
+            pending_quantity=order.quantity,
+            status="OPEN",
+            order_type=order.order_type,
+            product=order.product,
+            average_price=0.0,
+            tag=order.tag,
+            placed_at=placed_at or datetime.now(_IST),
+            fills=[],
+        )
+        self._requests[order_id] = order
+        _log.info(
+            "paper_resting_order_restored order_id=%s symbol=%s qty=%s price=%s",
+            order_id,
+            order.symbol,
+            order.quantity,
+            order.price,
+        )
+        return True
 
     async def modify_order(self, order_id: str, params: dict[str, Any]) -> str:
         if order_id not in self._orders:
@@ -427,7 +482,7 @@ class PaperAdapter(BrokerInterface):
             return order  # feed hiccup — leave it resting, next cycle retries
         if not ltp:
             return order
-        filled, fill = check_fill(req, ltp, order_id, self._slippage_bps)
+        filled, fill = check_fill(req, ltp, order_id, self._slippage_bps, resting=True)
         if not filled or fill is None:
             return order
         self._fills[order_id] = [fill]

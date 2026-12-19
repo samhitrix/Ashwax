@@ -279,6 +279,9 @@ async def _pending(key, has_column=True, stacks=_STACKS, legacy="kite"):
         orchestrator.stack_is_paper(key),
         _ORDER_TYPES,
         **orchestrator._reseed_scope(key, stacks, legacy),
+        # Inside the rows' AMO validity window: paper CNC rows past it are expired
+        # (every swing strategy earlier, which is not what this test covers.
+        now=datetime(2026, 8, 28, 3, 0, tzinfo=UTC),
     )
     return sorted(mgr.pending_entry_ids())
 

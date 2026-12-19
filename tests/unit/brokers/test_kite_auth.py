@@ -62,7 +62,7 @@ async def test_login_happy_path() -> None:
     }
 
     with (
-        patch("src.brokers.adapters.kite.auth.keyring.get_password") as mock_kr,
+        patch("src.brokers.adapters.kite.auth.get_machine_secret") as mock_kr,
         patch("src.brokers.adapters.kite.auth._do_web_login", new_callable=AsyncMock) as mock_web,
         patch.object(auth._kite, "generate_session", return_value=fake_session_data),
     ):
@@ -82,7 +82,7 @@ async def test_login_missing_password_raises() -> None:
     auth = _make_auth()
 
     with (
-        patch("src.brokers.adapters.kite.auth.keyring.get_password", return_value=None),
+        patch("src.brokers.adapters.kite.auth.get_machine_secret", return_value=None),
         pytest.raises(ValueError, match="No login password"),
     ):
         await auth.login()
@@ -94,7 +94,7 @@ async def test_login_missing_totp_raises() -> None:
 
     with (
         patch(
-            "src.brokers.adapters.kite.auth.keyring.get_password",
+            "src.brokers.adapters.kite.auth.get_machine_secret",
             side_effect=["password123", None],
         ),
         pytest.raises(ValueError, match="No TOTP secret"),

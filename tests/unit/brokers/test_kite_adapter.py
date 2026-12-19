@@ -609,7 +609,8 @@ async def test_get_margins() -> None:
     }
     with patch.object(adapter._kite, "margins", return_value=raw):
         margin = await adapter.get_margins()
-    assert margin.equity == 200000.0
+    assert margin.equity == 250000.0  # account value: net + margin in use
+    assert margin.fno_usable == 200000.0
     assert margin.available_cash == 150000.0
     assert margin.used_margin == 50000.0
     assert margin.collateral == 10000.0

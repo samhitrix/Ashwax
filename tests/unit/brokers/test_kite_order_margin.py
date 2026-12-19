@@ -32,16 +32,17 @@ def _block(total: float) -> dict[str, object]:
 
 def test_real_basket_reply_uses_the_netted_final_total() -> None:
     reply = {
-        "initial": _block(189981.22),
-        "final": _block(184839.72),
-        "orders": [_block(160708.535), _block(29272.685)],
+        "initial": _block(190000.0),
+        "final": _block(185000.0),
+        "orders": [_block(160000.0), _block(30000.0)],
         "charges": {"brokerage": 40.0, "total": 61.0},
     }
     res = _order_margin_from_kite(reply)
     assert res.total_margin == pytest.approx(
-        184839.72
+        185000.0
     )  # after hedge/netting, not the 'initial' figure
-    assert res.per_leg == pytest.approx([160708.535, 29272.685])  # diagnostic only, never summed
+    assert res.initial_margin == pytest.approx(190000.0)  # what leg-by-leg placing needs
+    assert res.per_leg == pytest.approx([160000.0, 30000.0])  # diagnostic only, never summed
     assert res.raw is reply
 
 

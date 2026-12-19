@@ -247,16 +247,20 @@ def test_flattrade_capability_flags_are_safe_defaults(monkeypatch: pytest.Monkey
     assert ft["exchanges"] == ["NSE", "BSE", "NFO", "BFO", "MCX"]
     assert ft["gtt_fallback"] == "manual_sl_target_orders"
     assert ft["totp_required"] is False
-    assert ft["margin_api_verified"] is False
-    assert "UNVERIFIED" in ft["_margin_note"]
+    assert ft["margin_api_verified"] is True  # checked against Kite, earlier
+    assert ft["live_orders_verified"] is True
     assert "UNVERIFIED" in ft["_note"]
 
 
-async def test_flattrade_gtt_not_implemented_and_errors_normalise(
+async def test_flattrade_gtt_is_refused_while_live_orders_are_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from src.brokers.adapters.flattrade import adapter as adapter_mod
+
+    monkeypatch.setitem(adapter_mod._CAPS, "live_orders_verified", False)
     _flattrade_env(monkeypatch, "tok")
     broker = create_broker("flattrade")
-    with pytest.raises(NotImplementedError, match="UNVERIFIED"):
+    with pytest.raises(NotImplementedError, match="live_orders_verified"):
         await broker.cancel_gtt("1")
+    assert broker.supports_gtt() is False
     assert broker.normalize_error({"stat": "Not_Ok", "emsg": "Invalid Input"}).code == "INPUT"

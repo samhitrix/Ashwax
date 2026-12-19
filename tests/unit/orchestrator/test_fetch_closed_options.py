@@ -1,4 +1,4 @@
-"""Tests for src.orchestrator._fetch_closed_options_from_db.
+"""Tests for src.orchestrator._fetch_closed_options_from_db (earlier.
 
 Options positions live in options_positions, never in paper_trades/trades, so every
 options strategy was invisible to the Intelligence/Learning tabs. Made-up values only.

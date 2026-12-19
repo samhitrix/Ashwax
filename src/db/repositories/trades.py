@@ -8,7 +8,7 @@ The is_paper flag selects the target table; callers never reference table names 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
@@ -270,6 +270,28 @@ class TradeRepository:
                     " ORDER BY exit_timestamp DESC LIMIT $1 OFFSET $2",
                     limit,
                     offset,
+                )
+            )
+
+    async def partial_exits(
+        self, trade_ids: list[str], day: date, *, is_paper: bool
+    ) -> list[asyncpg.Record]:
+        """Equity part-sales from the ledger: every one of ``trade_ids`` plus every one made on
+        IST ``day``. Columns trade_id, symbol, segment, pnl, day."""
+        async with self._pool.acquire() as conn:
+            return list(
+                await conn.fetch(
+                    """
+                    SELECT trade_id, symbol, segment, pnl,
+                           (occurred_at AT TIME ZONE 'Asia/Kolkata')::date AS day
+                      FROM trade_executions
+                     WHERE instrument = 'EQUITY' AND event = 'PARTIAL_EXIT' AND is_paper = $1
+                       AND (trade_id = ANY($2::text[])
+                            OR (occurred_at AT TIME ZONE 'Asia/Kolkata')::date = $3)
+                    """,
+                    is_paper,
+                    trade_ids,
+                    day,
                 )
             )
 

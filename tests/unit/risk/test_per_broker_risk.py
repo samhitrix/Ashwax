@@ -147,7 +147,9 @@ def test_refresh_with_flag_computes_caps_per_key() -> None:
     assert caps["live:kite"]["max_intraday_loss_per_trade"] == pytest.approx(500.0)
     assert caps["live:angel_one"]["max_intraday_loss_per_trade"] == pytest.approx(100.0)
     assert caps["live:angel_one"]["max_intraday_daily_loss"] == pytest.approx(300.0)
-    assert caps["live:angel_one"]["max_options_daily_loss"] == pytest.approx(1_000.0)
+    assert caps["live:angel_one"]["max_options_daily_loss"] == pytest.approx(
+        2_000.0
+    )  # 1%
     assert ctx.mode_drawdown_pct == {"live:kite": 0.0, "live:angel_one": 0.0}
 
 

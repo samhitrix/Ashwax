@@ -1,6 +1,8 @@
 import { useApi } from '../../hooks/useApi';
 import { cn } from '../../utils/cn';
 import { fmtRupees, fmtSigned, pnlClass } from './format';
+import { OptionsDailyProfitExitTile } from './OptionsDailyProfitExitTile';
+import { SellerDeskStatusTile } from './SellerDeskStatusTile';
 import type { FundsMarginsResponse, OptionPosition } from './types';
 
 type Mode = 'paper' | 'live';
@@ -51,8 +53,11 @@ export function FundsMarginsPanel({ positions, modeFilter }: { positions: Option
   const todayBooked = a.todayBooked + (both?.todayBooked ?? 0);
 
   const ceiling = side?.sharedRiskCeiling ?? 0;
-  const ceilingPct = ceiling > 0 ? Math.min(999, (a.marginUsed / ceiling) * 100) : 0;
-  const ceilingOver = ceiling > 0 && a.marginUsed > ceiling;
+  const riskUsed = side?.sharedRiskUsed ?? 0;
+  const totalRisk = side?.totalRiskUsed;
+  const outsideLimit = totalRisk != null ? totalRisk - riskUsed : 0;
+  const ceilingPct = ceiling > 0 ? Math.min(999, (riskUsed / ceiling) * 100) : 0;
+  const ceilingOver = ceiling > 0 && riskUsed > ceiling;
   const num = 'text-xl font-bold tabular-nums';
 
   return (
@@ -69,18 +74,24 @@ export function FundsMarginsPanel({ positions, modeFilter }: { positions: Option
           <span className={cn(num, 'text-gray-100')}>{fmtRupees(a.marginUsed)}</span>
         </Card>
         <Card
-          label="Shared-Risk Ceiling"
+          label="Max loss — all open"
           sub={
-            <span className="flex items-center gap-1.5">
-              <span className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">
-                <span className={cn('block h-full', ceilingOver ? 'bg-amber-500' : 'bg-green-500')} style={{ width: `${Math.min(100, ceilingPct)}%` }} />
+            <span className="block space-y-1">
+              <span className="block">
+                Limit {fmtRupees(riskUsed)} / {ceiling ? fmtRupees(ceiling) : '—'}
+                {outsideLimit > 0 && ` · ${fmtRupees(outsideLimit)} outside it`}
               </span>
-              <span className={ceilingOver ? 'text-amber-400' : 'text-green-400'}>{ceilingPct.toFixed(0)}%</span>
+              <span className="flex items-center gap-1.5">
+                <span className="flex-1 h-1.5 bg-gray-800 rounded-full overflow-hidden">
+                  <span className={cn('block h-full', ceilingOver ? 'bg-amber-500' : 'bg-green-500')} style={{ width: `${Math.min(100, ceilingPct)}%` }} />
+                </span>
+                <span className={ceilingOver ? 'text-amber-400' : 'text-green-400'}>{ceilingPct.toFixed(0)}%</span>
+              </span>
             </span>
           }
         >
-          <span className={cn('text-base font-bold tabular-nums', ceilingOver ? 'text-amber-400' : 'text-green-400')}>
-            {fmtRupees(a.marginUsed)} / {ceiling ? fmtRupees(ceiling) : '—'}
+          <span className={cn(num, 'text-gray-100')} title="Defined-risk spreads at max loss; straddles at their stops (a gap can lose more)">
+            {totalRisk != null ? fmtRupees(totalRisk) : '—'}
           </span>
         </Card>
         <Card label="Total P&L" sub={`Unbooked ${fmtSigned(unbooked)} · Booked ${fmtSigned(booked)}`}>
@@ -89,6 +100,10 @@ export function FundsMarginsPanel({ positions, modeFilter }: { positions: Option
         <Card label="Today's P&L" sub={`Unbooked ${fmtSigned(todayUnbooked)} · Booked ${fmtSigned(todayBooked)}`}>
           <span className={cn(num, pnlClass(todayUnbooked + todayBooked))}>{fmtSigned(todayUnbooked + todayBooked)}</span>
         </Card>
+      </div>
+      <div className="mt-3">
+        <OptionsDailyProfitExitTile positions={positions} modeFilter={modeFilter} />
+        <SellerDeskStatusTile modeFilter={modeFilter} />
       </div>
     </div>
   );

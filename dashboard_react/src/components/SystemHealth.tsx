@@ -4,7 +4,11 @@ import { cn } from '../utils/cn';
 
 interface GapRiskItem { symbol: string; action: string; gap_risk_pct: number; reason: string; }
 interface EdgeDecayData { [strategy: string]: { verdict: string; reason: string } }
-interface WeeklyPnL { weeks: Record<string, number>; consecutive_negative: number; halt_threshold: number; halted: boolean }
+interface WeeklyPnL {
+  halt_enabled: boolean; halted: boolean; lookback_days: number; max_loss_pct: number;
+  live_pnl_window: number; live_loss_limit: number;
+  paper_weeks: Record<string, number>; paper_consecutive_negative: number; paper_warn_threshold: number; paper_warning: boolean;
+}
 interface CostErosion { level: string; cost_ratio: number; trade_count: number; reason: string }
 interface LlmProviderRow { provider: string; model: string; status: string; latency_ms?: number | null; error?: string }
 interface LlmChainRow { chain: string; status: string; answered_by?: string | null; primary?: string; latency_ms?: number | null; error?: string }
@@ -73,13 +77,13 @@ export function SystemHealth() {
 
         <div className="bg-[#161b22] rounded-xl p-4 border border-gray-800">
           <div className="flex items-center gap-3">
-            <div className={cn('w-10 h-10 rounded-lg flex items-center justify-center', weeklyPnl?.halted ? 'bg-red-500/20' : 'bg-green-500/20')}>
-              <Activity className={cn('w-5 h-5', weeklyPnl?.halted ? 'text-red-400' : 'text-green-400')} />
+            <div className={cn('w-10 h-10 rounded-lg flex items-center justify-center', weeklyPnl?.paper_warning ? 'bg-orange-500/20' : 'bg-green-500/20')}>
+              <Activity className={cn('w-5 h-5', weeklyPnl?.paper_warning ? 'text-orange-400' : 'text-green-400')} />
             </div>
             <div>
-              <div className="text-xs text-gray-400">Neg. Weeks</div>
-              <div className={cn('text-xl font-bold font-mono', (weeklyPnl?.consecutive_negative ?? 0) > 0 ? 'text-orange-400' : 'text-green-400')}>
-                {weeklyPnl?.consecutive_negative ?? 0}/{weeklyPnl?.halt_threshold ?? 4}
+              <div className="text-xs text-gray-400">Paper Neg. Weeks</div>
+              <div className={cn('text-xl font-bold font-mono', (weeklyPnl?.paper_consecutive_negative ?? 0) > 0 ? 'text-orange-400' : 'text-green-400')}>
+                {weeklyPnl?.paper_consecutive_negative ?? 0}/{weeklyPnl?.paper_warn_threshold ?? 4}
               </div>
             </div>
           </div>
@@ -133,7 +137,25 @@ export function SystemHealth() {
         <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-4 flex items-center gap-3">
           <XCircle className="w-5 h-5 text-red-400 flex-shrink-0" />
           <span className="text-red-400 font-medium">
-            Trading HALTED — {weeklyPnl.consecutive_negative} consecutive negative weeks (threshold: {weeklyPnl.halt_threshold})
+            LIVE trading HALTED — live P&L last {weeklyPnl.lookback_days}d ₹{weeklyPnl.live_pnl_window.toLocaleString('en-IN', { maximumFractionDigits: 0 })} hit the
+            −₹{weeklyPnl.live_loss_limit.toLocaleString('en-IN', { maximumFractionDigits: 0 })} limit ({weeklyPnl.max_loss_pct}% of equity). Paper keeps trading.
+            Switch: risk.json live_loss_halt.enabled
+          </span>
+        </div>
+      )}
+      {weeklyPnl && !weeklyPnl.halt_enabled && (
+        <div className="bg-yellow-500/10 border border-yellow-500/30 rounded-xl p-4 flex items-center gap-3">
+          <AlertTriangle className="w-5 h-5 text-yellow-400 flex-shrink-0" />
+          <span className="text-yellow-400 font-medium">
+            Live loss halt is OFF (risk.json live_loss_halt.enabled = false) — live P&L last {weeklyPnl.lookback_days}d ₹{weeklyPnl.live_pnl_window.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+          </span>
+        </div>
+      )}
+      {weeklyPnl?.paper_warning && (
+        <div className="bg-orange-500/10 border border-orange-500/30 rounded-xl p-4 flex items-center gap-3">
+          <AlertTriangle className="w-5 h-5 text-orange-400 flex-shrink-0" />
+          <span className="text-orange-400 font-medium">
+            Paper warning — {weeklyPnl.paper_consecutive_negative} losing paper weeks in a row (warn at {weeklyPnl.paper_warn_threshold}). Paper is not halted.
           </span>
         </div>
       )}

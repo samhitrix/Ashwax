@@ -43,6 +43,9 @@ NFO_EQUITY_CSV = "\n".join(
 # File name -> CSV text, as served under the scripmaster/ URL prefix.
 FILES: dict[str, str] = {
     "NSE_Equity.csv": NSE_EQUITY_CSV,
+    "BSE_Equity.csv": "Exchange,Token,Lotsize,Symbol,Tradingsymbol,Instrument,Expiry,Strike,Optiontype",
     "Nfo_Index_Derivatives.csv": NFO_INDEX_CSV,
     "Nfo_Equity_Derivatives.csv": NFO_EQUITY_CSV,
+    "Bfo_Index_Derivatives.csv": "Exchange,Token,Lotsize,Symbol,Tradingsymbol,Instrument,Expiry,Strike,Optiontype",
+    "Bfo_Equity_Derivatives.csv": "Exchange,Token,Lotsize,Symbol,Tradingsymbol,Instrument,Expiry,Strike,Optiontype",
 }

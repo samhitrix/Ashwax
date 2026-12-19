@@ -84,7 +84,8 @@ def test_shipped_block_is_the_agreed_sensex_straddle(monkeypatch: pytest.MonkeyP
     # their validity is pinned here -- not their current values.
     assert 0 < cfg.sl_pct_ce <= 500 and 0 < cfg.sl_pct_pe <= 500
     assert cfg.entry_time < cfg.exit_time < sessions.regular_close("nse_fo")
-    assert cfg.skip_weekdays == frozenset()  # test N traded every day
+    # skip_weekdays is an operator knob too (specific days skipped deliberately, earlier): only validity.
+    assert cfg.skip_weekdays <= frozenset(range(5))
     assert cfg.wing_points == 0 and cfg.allow_naked
 
 

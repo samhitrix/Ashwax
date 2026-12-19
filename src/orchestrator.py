@@ -36,8 +36,12 @@ from src.brokers.stack_keys import (
     stack_is_paper,
     stack_key,
 )
+from src.infrastructure.fix_requests import _fix_request_loop
 from src.infrastructure.logger import get_logger, setup_logging, strategy_logged
+from src.infrastructure.loop_watch import flush as _loop_watch_flush
+from src.infrastructure.loop_watch import tick, watched
 from src.infrastructure.singleton import acquire_singleton_lock
+from src.infrastructure.wake import WakeRegistry, wake_sleep
 from src.market import sessions as _sessions
 from src.market.calendar import is_trading_day, load_holidays
 from src.risk.gate_log import log_gate_decisions
@@ -555,10 +559,27 @@ def _resolve_sector_declining(symbol: str) -> bool:
         return False
 
 
+def _load_cached_industry_map() -> dict[str, str]:
+    try:
+        from src.market_data.sector_constituents import load_industry_map
+
+        return load_industry_map(refresh_if_stale=False)  # file read only, never the network
+    except Exception:  # noqa: BLE001 -- no cache yet: _SYMBOL_TO_SECTOR fallback still applies
+        return {}
+
+
+# NSE Nifty 500 symbol -> Industry (one per stock). Filled from cache at import, refreshed
+# off-loop by _rs_ranking_loop. Updated in place so every reader sees the refresh.
+_INDUSTRY_MAP: dict[str, str] = _load_cached_industry_map()
+
+
 def _resolve_sector(symbol: str) -> str:
-    """Sector name for `symbol` via _SYMBOL_TO_SECTOR, "" if unmapped — feeds
-    CRMSignal.sector for CRM's sector exposure cap (G7)."""
-    return _SYMBOL_TO_SECTOR.get(symbol.split(":")[-1], "")
+    """Industry for `symbol` -- feeds CRMSignal.sector for CRM's sector exposure cap (G7) and the
+    swing prompt. NSE's Nifty 500 Industry first: the old _SYMBOL_TO_SECTOR list held ~30 large
+    caps, so 10 of 11 names llm_swing_agent traded resolved to "" and the cap could never bind.
+    "" if unmapped."""
+    bare = symbol.split(":")[-1]
+    return _INDUSTRY_MAP.get(bare) or _SYMBOL_TO_SECTOR.get(bare, "")
 
 
 def _position_open_risk(p: Any) -> float:
@@ -571,25 +592,67 @@ def _position_open_risk(p: Any) -> float:
     return max(0.0, per_share) * qty
 
 
+def _paper_own_book_pos(stack_paper: bool, p: Any, crm_ctx: Any) -> bool:
+    """A PAPER position of a capital.json intraday/swing.paper_own_book_strategies strategy.
+    Such positions are bounded by their own notional and stop, so they are left out of the
+    shared exposure / open-risk / sector sums -- they must never crowd out another
+    strategy's (or a live) entry."""
+    name = str(getattr(p, "strategy_name", ""))
+    if not stack_paper or name not in (getattr(crm_ctx, "paper_own_book_loss_cap", None) or {}):
+        return False
+    # Intraday own books hold MIS, swing own books hold delivery (CNC).
+    is_mis = str(getattr(p, "product", "")).upper() == "MIS"
+    return is_mis != (name in (getattr(crm_ctx, "swing_own_book_slots", None) or {}))
+
+
+def _without_swing_own_books(c: dict[str, Any], crm_ctx: Any) -> dict[str, Any]:
+    """Paper daily counters with the swing own books (capital.json
+    swing.paper_own_book_strategies) taken out of every count other strategies are capped
+    on, so a 20-slot own book never uses their open/new-trade room. Records each own
+    book's open positions in crm_ctx.swing_own_book_open (its own slot check, CRM G7)."""
+    slots = getattr(crm_ctx, "swing_own_book_slots", None) or {}
+    if not slots:
+        return c
+    out = dict(c)
+    per = dict(c.get("per_strategy") or {})
+    open_per = dict(c.get("open_per_strategy") or {})
+    held: dict[str, int] = {}
+    for name in slots:
+        n_new = int(per.pop(name, 0))
+        n_open = int(open_per.pop(name, 0))
+        held[name] = n_open
+        out["new_trades_today"] = max(0, int(out.get("new_trades_today", 0)) - n_new)
+        out["open_position_count"] = max(0, int(out.get("open_position_count", 0)) - n_open)
+    out["per_strategy"] = per
+    out["open_per_strategy"] = open_per
+    crm_ctx.swing_own_book_open = held
+    return out
+
+
+def _add_swing_sector_exposure(totals: dict[str, float], mode: str, positions: list[Any]) -> None:
+    """Add each swing (non-MIS) position's deployed capital to totals["<mode>:swing:<sector>"].
+    Intraday MIS is left out: its leveraged notional would swamp the swing cap, and intraday has
+    its own open-risk cap. Unmapped symbols ("" sector) are skipped."""
+    for p in positions:
+        if str(getattr(p, "product", "")).upper() == "MIS":
+            continue
+        sector = _resolve_sector(p.symbol)
+        if sector:
+            key = f"{mode}:swing:{sector}"
+            totals[key] = totals.get(key, 0.0) + float(p.quantity) * float(p.fill_price)
+
+
 def _update_open_risk_and_sector_exposure(crm_ctx: Any, positions: list[Any]) -> str:
-    """Recompute CRMContext.open_risk_rupees / sector_open_exposure_rupees from
-    the currently-monitored open positions (spec §6.3/§6.4 portfolio-level caps).
-    Runs every cycle alongside open_exposure_rupees — same data, same cadence.
+    """Recompute CRMContext.open_risk_rupees from the currently-monitored open positions
+    (spec §6.3 portfolio-level cap). Runs every cycle alongside open_exposure_rupees.
+    Sector exposure is NOT summed here: it is per mode and swing-only
+    (_add_swing_sector_exposure), so a paper book can never block a live entry.
 
     Returns "" on success, else the failure reason -- the caller fails the CRM closed
     (risk_inputs_unverified) rather than letting the caps read 0 / stale exposure.
     """
     try:
         crm_ctx.open_risk_rupees = sum(_position_open_risk(p) for p in positions)
-        sector_totals: dict[str, float] = {}
-        for p in positions:
-            sector = _resolve_sector(p.symbol)
-            if not sector:
-                continue
-            sector_totals[sector] = sector_totals.get(sector, 0.0) + float(p.quantity) * float(
-                p.fill_price
-            )
-        crm_ctx.sector_open_exposure_rupees = sector_totals
     except Exception as exc:
         _log.error("open_risk_recompute_failed err=%s", exc)
         return f"open_risk: {str(exc)[:120]}"
@@ -1101,9 +1164,9 @@ async def _refresh_intraday_ohlcv(
                 "kite_calls": _timing["calls"],
                 "sem_wait_s_sum": round(_timing["sem_wait_s"], 1),
                 "kite_call_s_sum": round(_timing["kite_call_s"], 1),
-                "kite_call_s_avg": round(_timing["kite_call_s"] / _timing["calls"], 2)
-                if _timing["calls"]
-                else 0.0,
+                "kite_call_s_avg": (
+                    round(_timing["kite_call_s"] / _timing["calls"], 2) if _timing["calls"] else 0.0
+                ),
             }
         },
     )
@@ -1122,6 +1185,7 @@ async def _ohlcv_intraday_loop(
     _IST = ZoneInfo("Asia/Kolkata")
 
     while not stop.is_set():
+        tick("_ohlcv_intraday_loop")
         now = datetime.now(_IST)
         if (
             _INGEST_TFS
@@ -1282,6 +1346,11 @@ async def _startup_ohlcv_backfill(broker: Any, shared: dict[str, Any]) -> None:
         )
 
 
+# A daily candle download where most symbols failed is retried this often until this hour (IST).
+_EOD_RETRY_SECONDS = 900.0
+_EOD_RETRY_UNTIL_HOUR = 22
+
+
 async def _eod_ohlcv_download_loop(
     broker: Any,
     shared: dict[str, Any],
@@ -1301,14 +1370,29 @@ async def _eod_ohlcv_download_loop(
 
     _IST = ZoneInfo("Asia/Kolkata")
     _last_run_date = None
+    # Persisted so a restart after today's download neither re-runs it nor leaves the
+    # swing scan (which waits on shared["eod_ohlcv_done_date"]) waiting forever.
+    _state_path = _LOGS / "eod_ohlcv_state.json"
+    try:
+        if _state_path.exists():
+            _saved = json.loads(_state_path.read_text(encoding="utf-8")).get("last_run_date")
+            if _saved == datetime.now(_IST).date().isoformat():
+                _last_run_date = datetime.now(_IST).date()
+                shared["eod_ohlcv_done_date"] = _last_run_date
+    except Exception as _se:
+        _log.warning("eod_ohlcv_state_read_err err=%s", _se)
+    _dl_at = _sessions.schedule_time("daily_ohlcv_download")
     while not stop.is_set():
         now = datetime.now(_IST)
+        # At/after the scheduled time, not only within its hour: a restart after
+        # 17:00 used to skip the day's download entirely.
         if (
             now.weekday() < 5
-            and now.hour == _sessions.schedule_time("daily_ohlcv_download").hour
+            and (now.hour, now.minute) >= (_dl_at.hour, _dl_at.minute)
             and _last_run_date != now.date()
         ):
             repo = shared.get("ohlcv_repo")
+            majority_failed = False
             if repo is not None:
                 try:
                     symbols = _fetch_nifty500_symbols()
@@ -1327,6 +1411,7 @@ async def _eod_ohlcv_download_loop(
                     ok = sum(1 for r in results if r is True)
                     _log.info("eod_ohlcv_download: %d/%d ok", ok, len(results))
                     if ok < len(results) // 2:
+                        majority_failed = True
                         _log.error(
                             "eod_ohlcv_download: MAJORITY FAILED (%d/%d) — likely "
                             "expired Kite token or API outage.",
@@ -1334,9 +1419,27 @@ async def _eod_ohlcv_download_loop(
                             len(results),
                         )
                 except Exception as exc:
+                    majority_failed = True
                     _log.error("eod_ohlcv_download failed: %s", exc)
+            # A failed day is retried, not marked done. Seen live: a run that loaded none of the symbols
+            # (dead Kite token), the day was released anyway, and the swing scan and the SMA445
+            # book ran on Friday's candles. Released at _EOD_RETRY_UNTIL_HOUR regardless, so the
+            # evening jobs (AMO placement) are never held past the night.
+            if majority_failed and now.hour < _EOD_RETRY_UNTIL_HOUR:
+                _log.warning("eod_ohlcv_download_retry_in_s=%d", _EOD_RETRY_SECONDS)
+                await asyncio.sleep(_EOD_RETRY_SECONDS)
+                continue
             _last_run_date = now.date()
-        await asyncio.sleep(300.0)
+            # Attempt finished (ok or not): release the swing scan. Symbols whose
+            # download failed are caught by the scan's per-symbol freshness check.
+            shared["eod_ohlcv_done_date"] = _last_run_date
+            try:
+                _state_path.write_text(
+                    json.dumps({"last_run_date": _last_run_date.isoformat()}), encoding="utf-8"
+                )
+            except Exception as _we:
+                _log.warning("eod_ohlcv_state_write_err err=%s", _we)
+        await asyncio.sleep(60.0 if _last_run_date != now.date() else 300.0)
 
 
 @strategy_logged(fixed="news_catalyst_momentum")
@@ -1719,7 +1822,7 @@ async def _execute_intraday_signal(
     """
     import time as _t
 
-    from src.risk.crm import CRMSignal
+    from src.risk.crm import CRMSignal, daily_trade_cap_reason
 
     # 1-trade-per-day gate (ORB max_trades_per_day=1)
     _today = now.date().isoformat()
@@ -1875,6 +1978,8 @@ async def _execute_intraday_signal(
         crm_ctx.current_equity = float(shared.get("current_equity", crm_ctx.current_equity))
         _refresh_options_risk_budget(crm_ctx)
         _risk_cap = intraday_risk_cap(crm_ctx)
+        _floor_equity = crm_ctx.current_equity  # min_qty_floor ceiling base
+        _adv_cap_qty: int | None = None
         _avail_cash = float(shared.get("available_cash", crm_ctx.current_equity))
         if not _is_paper and shared.get("per_broker_equity"):
             # Per-broker risk: size on the routed broker's OWN cap and cash; unknown => no trade.
@@ -1892,8 +1997,30 @@ async def _execute_intraday_signal(
                 _intraday_refusal(shared, sym, "broker_equity_unavailable", _bkey)
                 return None
             _risk_cap = intraday_risk_cap(broker_view(crm_ctx, _bkey))
+            _floor_equity = broker_view(crm_ctx, _bkey).current_equity
             _avail_cash = _funds[1]
+        # capital.json intraday.paper_own_book_strategies (PAPER only): fixed notional per
+        # trade, bounded by its own per-trade loss cap -- the tested system's size, so paper
+        # charges match the research cost. Skips the DMA cut and min_qty_floor below.
+        _own_book: tuple[float, float] | None = None
+        if _is_paper:
+            from src.risk.budget import get_budget as _ob_budget
+            from src.risk.budget import get_current_equity as _ob_equity
+
+            _own_book = _ob_budget().intraday.paper_own_book(strategy_name, _ob_equity())
+        if _own_book is not None:
+            _risk_cap = _own_book[1]
         _intended = intraday_position_size(entry, sl, _risk_cap, _avail_cash * crm_ctx.mis_leverage)
+        if _own_book is not None and entry > 0:
+            _intended = min(_intended, int(_own_book[0] // entry))
+            _log.info(
+                "intraday_paper_own_book symbol=%s strategy=%s notional=%.0f loss_cap=%.0f qty=%d",
+                sym,
+                strategy_name,
+                _own_book[0],
+                _own_book[1],
+                _intended,
+            )
         # Per-stock daily-trend caution: shrink size when this intraday breakout fights
         # the stock's own 50/200 DMA. Soft (size cut), fail-open on missing daily data.
         _dma_mult = 1.0
@@ -1955,7 +2082,7 @@ async def _execute_intraday_signal(
                             now=now,
                         )
                         return None
-                    if _dma_mult < 1.0:
+                    if _dma_mult < 1.0 and _own_book is None:
                         _intended = max(1, int(_intended * _dma_mult))
                         _log.info(
                             "intraday_dma_caution symbol=%s dir=%s mult=%.2f qty=%d",
@@ -1969,6 +2096,8 @@ async def _execute_intraday_signal(
                     if crm_ctx.max_adv_participation_pct > 0 and "volume" in _ddf.columns:
                         _adv = float(_ddf["volume"].iloc[-20:].mean())
                         _adv_cap = int(_adv * crm_ctx.max_adv_participation_pct / 100.0)
+                        if _adv > 0:
+                            _adv_cap_qty = _adv_cap
                         if _adv > 0 and _intended > _adv_cap:
                             _log.info(
                                 "intraday_adv_cap symbol=%s qty=%d -> %d adv20=%.0f pct=%.2f",
@@ -2056,7 +2185,10 @@ async def _execute_intraday_signal(
 
             shared["intraday_g9_llm"] = make_intraday_gate_llm_client()
         _g9 = shared.get("intraday_g9_llm") if _originated else shared.get("g9_llm")
-        if _g9 is not None and (_required or not crm_ctx.llm_bypass):
+        _review = _g9 is not None and (_required or not crm_ctx.llm_bypass)
+        # G7 refuses a trade past its daily cap whatever the reviewer says: don't ask it.
+        _capped = daily_trade_cap_reason(crm_signal, crm_ctx) if _review else None
+        if _review and not _capped:
             from src.llm.providers import g9_chain_timeout
             from src.llm.trade_evaluator import evaluate_trade as _eval_trade
             from src.llm.trade_evaluator import evaluate_trade_gated as _eval_trade_gated
@@ -2123,7 +2255,7 @@ async def _execute_intraday_signal(
                 _v["latency_ms"],
                 _v["llm_reason"][:100],
             )
-        if _required and not crm_signal.meta.get("llm_evaluated", False):
+        if _required and not _capped and not crm_signal.meta.get("llm_evaluated", False):
             _log.warning(
                 "intraday_g9_no_verdict sym=%s strategy=%s — LLM gate required, trade skipped (%s)",
                 sym,
@@ -2154,6 +2286,24 @@ async def _execute_intraday_signal(
             return None
         crm_ctx.current_equity = float(shared.get("current_equity", crm_ctx.current_equity))
         _refresh_options_risk_budget(crm_ctx)
+        from src.risk.qty_floor import apply_qty_floor
+
+        # min_qty_floor: re-size after the LLM verdict is in meta. The DMA multiplier is a
+        # conviction input here, not a second size cut. Never refuses a trade.
+        if _own_book is None and apply_qty_floor(
+            crm_signal,
+            segment="intraday",
+            is_paper=_is_paper,
+            entry=entry,
+            sl=sl,
+            equity=_floor_equity,
+            available_funds=_avail_cash * crm_ctx.mis_leverage,
+            dma_mult=_dma_mult,
+            setup_q=_setup_q,
+            extra_cap_qty=_adv_cap_qty,
+            log=_log,
+        ):
+            _intended = crm_signal.intended_quantity
         try:
             decision = crm.evaluate(crm_signal, crm_ctx)
         except Exception as exc:
@@ -2392,7 +2542,7 @@ async def _execute_intraday_signal(
         entry,
         sl,
         target,
-        paper_mode,
+        _is_paper,
     )
     # placed_id is set at fill above; cast narrows str | None -> str for the typed return.
     return (
@@ -2491,7 +2641,12 @@ async def _refresh_daily_counters_unchecked(
         # Union across every active stack — this field isn't mode-split (only the
         # 4 counters explicitly confirmed with the user are), it's total deployed
         # capital across whatever's actually open.
-        _monitored_all = [p for s in _stacks.values() for p in s["order_monitor"].get_monitored()]
+        _monitored_all = [
+            p
+            for _sk, s in _stacks.items()
+            for p in s["order_monitor"].get_monitored()
+            if not _paper_own_book_pos(stack_is_paper(_sk), p, crm_ctx)
+        ]
         crm_ctx.open_exposure_rupees = sum(
             float(p.quantity) * float(p.fill_price) for p in _monitored_all
         )
@@ -2500,6 +2655,7 @@ async def _refresh_daily_counters_unchecked(
         # Open risk is a risk budget, so it IS mode-split (paper never uses live's).
         try:
             _mor: dict[str, float] = {}
+            _mse: dict[str, float] = {}  # "<mode>:swing:<sector>" -> deployed rupees
             # Keyed by CRM mode label: every live stack sums into the legacy "live"
             # budget (identical to today with one live stack; per-broker keys come later).
             _pbe = bool(shared.get("per_broker_equity"))
@@ -2512,25 +2668,44 @@ async def _refresh_daily_counters_unchecked(
                     # broker_view would read as the COMBINED live bucket.
                     for _key0 in (_k, f"{_k}:intraday", f"{_k}:swing"):
                         _mor.setdefault(_key0, 0.0)
-                for p in s["order_monitor"].get_monitored():
+                _pos = [
+                    p
+                    for p in s["order_monitor"].get_monitored()
+                    if not _paper_own_book_pos(stack_is_paper(_k), p, crm_ctx)
+                ]
+                for p in _pos:
                     _r = _position_open_risk(p)
                     _eng = "intraday" if str(p.product).upper() == "MIS" else "swing"
                     for _lb in _labels:
                         _mor[_lb] = _mor.get(_lb, 0.0) + _r
                         _mor[f"{_lb}:{_eng}"] = _mor.get(f"{_lb}:{_eng}", 0.0) + _r
+                _add_swing_sector_exposure(_mse, _m, _pos)
             crm_ctx.mode_open_risk_rupees = _mor
+            crm_ctx.mode_sector_exposure_rupees = _mse
         except Exception as exc:
             _log.error("mode_open_risk_recompute_failed err=%s", exc)
             risk_fail.append(f"mode_open_risk: {str(exc)[:120]}")
     else:
         om = shared.get("order_monitor")
         if om is not None:
-            _monitored_all = om.get_monitored()
+            _paper_l = bool(shared.get("paper_mode", True))
+            _monitored_all = [
+                p for p in om.get_monitored() if not _paper_own_book_pos(_paper_l, p, crm_ctx)
+            ]
             crm_ctx.open_exposure_rupees = sum(
                 float(p.quantity) * float(p.fill_price) for p in _monitored_all
             )
             if _fail := _update_open_risk_and_sector_exposure(crm_ctx, _monitored_all):
                 risk_fail.append(_fail)
+            try:
+                _mse_l: dict[str, float] = {}
+                _add_swing_sector_exposure(
+                    _mse_l, "paper" if shared.get("paper_mode", True) else "live", _monitored_all
+                )
+                crm_ctx.mode_sector_exposure_rupees = _mse_l
+            except Exception as exc:
+                _log.error("sector_exposure_recompute_failed err=%s", exc)
+                risk_fail.append(f"sector_exposure: {str(exc)[:120]}")
 
     pe = shared.get("paper_ledger")
     if pe is not None:
@@ -2560,11 +2735,22 @@ async def _refresh_daily_counters_unchecked(
             for _mode in _modes_to_fetch:
                 _table = "paper_trades" if _mode == "paper" else "trades"
                 c = await pe.daily_risk_counters(table=_table)
+                if _table == "paper_trades":
+                    c = _without_swing_own_books(c, crm_ctx)
                 # Intraday's OWN daily-loss figure (config/capital.json
                 # intraday.max_loss_per_day), completely separate from swing's P&L
                 # (swing has no daily limit by design) -- earlier.
                 try:
-                    _ic = await pe.daily_risk_counters(table=_table, product="MIS")
+                    _ic = await pe.daily_risk_counters(
+                        table=_table,
+                        product="MIS",
+                        # paper own books are bounded by their own stops, not this breaker
+                        exclude_strategies=(
+                            tuple(crm_ctx.paper_own_book_loss_cap)
+                            if _table == "paper_trades"
+                            else ()
+                        ),
+                    )
                     crm_ctx.mode_intraday_daily_loss_so_far[_mode] = float(_ic["daily_loss_so_far"])
                 except Exception as _ice:
                     _log.warning("intraday_daily_loss_refresh_failed mode=%s err=%s", _mode, _ice)
@@ -2804,6 +2990,7 @@ async def _enforce_intraday_daily_loss_breaker(
             reason="INTRADAY_DAILY_LOSS_BREAKER",
             price_mode="ltp",
             order_monitors=_order_monitors_from_shared(shared),
+            exclude_strategies=tuple(getattr(crm_ctx, "paper_own_book_loss_cap", None) or {}),
         )
         _log.error(
             "intraday_daily_loss_breaker_flattened mode=%s loss=%.0f cap=%.0f closed=%d",
@@ -2897,6 +3084,7 @@ async def _intraday_signal_scan_loop(
         _log_i.warning("intraday_llm_disabled reason=no_provider (GEMINI/GROQ/OLLAMA)")
 
     while not stop.is_set():
+        tick("_intraday_signal_scan_loop")
         now = datetime.now(_IST)
         mins = now.hour * 60 + now.minute
         # earlier: the per-symbol scan body measured fast (duration_s ~8s
@@ -4226,15 +4414,29 @@ async def _rs_ranking_loop(
         lookback_days=int(rs_cfg.get("lookback_days", 252)),
         top_n=int(rs_cfg.get("top_n", 20)),
         blacklist_bottom_pct=float(rs_cfg.get("blacklist_bottom_pct", 20.0)),
-        min_rs_to_trade=float(_rs_thresholds["min_rs_to_trade"])
-        if "min_rs_to_trade" in _rs_thresholds
-        else None,
-        blacklist_below=float(_rs_thresholds["blacklist_below"])
-        if "blacklist_below" in _rs_thresholds
-        else None,
+        min_rs_to_trade=(
+            float(_rs_thresholds["min_rs_to_trade"])
+            if "min_rs_to_trade" in _rs_thresholds
+            else None
+        ),
+        blacklist_below=(
+            float(_rs_thresholds["blacklist_below"])
+            if "blacklist_below" in _rs_thresholds
+            else None
+        ),
     )
 
     while not stop.is_set():
+        try:
+            # Weekly NSE re-fetch inside (no-op read while the cache is fresh), in a thread so
+            # the 15 s network timeout can never stall the event loop.
+            from src.market_data.sector_constituents import load_industry_map
+
+            _ind = await asyncio.to_thread(load_industry_map)
+            if _ind:
+                _INDUSTRY_MAP.update(_ind)
+        except Exception as _ind_exc:  # noqa: BLE001 -- keep the map already loaded
+            _log.warning("industry_map_refresh_failed err=%s", str(_ind_exc)[:120])
         try:
             prices_df, nifty = await _load_ohlcv_prices_db(shared)
             if prices_df is None or prices_df.empty:
@@ -4263,6 +4465,18 @@ async def _rs_ranking_loop(
                     for r in result.leaders + result.improvers + result.blacklist
                 }
                 shared["rs_improvers"] = {r.symbol for r in result.improvers}
+                from src.strategies.llm_swing.pipeline import market_breadth_above_sma
+
+                shared["breadth_above_200dma"] = market_breadth_above_sma(prices_df)
+                _log.info(
+                    "market_breadth above_200dma=%s symbols=%d",
+                    (
+                        "unknown"
+                        if shared["breadth_above_200dma"] is None
+                        else f"{100 * shared['breadth_above_200dma']:.1f}%"
+                    ),
+                    prices_df.shape[1],
+                )
                 # DB write (truth store)
                 _mdr = shared.get("market_data_repo")
                 if _mdr is not None:
@@ -5121,6 +5335,16 @@ def _swing_cash_backlog_entry(c: dict[str, Any], retries_used: int) -> dict[str,
     }
 
 
+def _last_bar_date_ist(df: Any) -> Any:
+    """IST calendar date of a daily frame's last bar (index may be UTC or naive)."""
+    import pandas as _pd
+
+    ts = _pd.Timestamp(df.index[-1])
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Kolkata")
+    return ts.date()
+
+
 async def _swing_signal_scan_loop(
     shared: dict[str, Any],
     stop: asyncio.Event,
@@ -5170,6 +5394,7 @@ async def _swing_signal_scan_loop(
     _amo_backlog_path = _LOGS / "swing_amo_retry_backlog.json"
 
     while not stop.is_set():
+        tick("_swing_signal_scan_loop")
         now = _dt.now(_IST)
         today = now.date()
         is_weekday = today.weekday() < 5
@@ -5183,7 +5408,20 @@ async def _swing_signal_scan_loop(
             await _process_swing_amo_retry_backlog(shared, _amo_backlog_path, now)
         except Exception as _are:
             _swing_log.warning("swing_amo_retry_loop_err err=%s", _are)
+        try:
+            await _process_next_open_exits(shared, _NEXT_OPEN_EXITS_PATH, now)
+        except Exception as _noe:
+            _swing_log.warning("swing_next_open_exit_err err=%s", _noe)
 
+        # The scan must see TODAY's daily candle. The EOD download is scheduled at the
+        # same time as the scan and takes ~15 min, so the scan used to run first and
+        # judge the previous session's bar (earlier: every swing signal one
+        # session late). Wait until today's download attempt has finished.
+        eod_ready = shared.get("eod_ohlcv_done_date") == today
+        if is_weekday and past_scan_time and _last_scan_date != today and not eod_ready:
+            _swing_log.debug("swing_scan_wait reason=eod_ohlcv_download_not_done today=%s", today)
+            await asyncio.sleep(30.0)
+            continue
         if not (is_weekday and past_scan_time and _last_scan_date != today):
             _swing_log.debug(
                 "swing_daily_trail_wait tracked=%d is_weekday=%s past_scan_time=%s "
@@ -5197,9 +5435,11 @@ async def _swing_signal_scan_loop(
                 _SCAN_MIN,
                 _last_scan_date,
                 today,
-                "already_ran_today"
-                if _last_scan_date == today
-                else ("weekend" if not is_weekday else "before_scan_time"),
+                (
+                    "already_ran_today"
+                    if _last_scan_date == today
+                    else ("weekend" if not is_weekday else "before_scan_time")
+                ),
             )
         if is_weekday and past_scan_time and _last_scan_date != today:
             try:
@@ -5220,8 +5460,9 @@ async def _swing_signal_scan_loop(
                     if bare_sym in daily_frames:
                         return daily_frames[bare_sym]
                     try:
-                        # 500 bars of daily history for long-period indicators.
-                        df = await ohlcv_repo.fetch_dataframe(bare_sym, "1d", 500)
+                        # 800 bars of daily history: flat_resistance_breakout reads
+                        # weekly swing highs up to 156 weeks (~780 sessions) back.
+                        df = await ohlcv_repo.fetch_dataframe(bare_sym, "1d", 800)  # type: ignore[union-attr]
                     except Exception as _fe:
                         _swing_log.warning(
                             "swing_scan_fetch_err sym=%s err=%s: %s",
@@ -5231,6 +5472,19 @@ async def _swing_signal_scan_loop(
                         )
                         return None
                     if df is not None and len(df) >= 50:
+                        _last_bar = _last_bar_date_ist(df)
+                        if _last_bar != today:
+                            # Fail closed: a stale bar (download failed for this
+                            # symbol, or a holiday) must not produce a signal or a
+                            # trail step judged on an old candle.
+                            _swing_log.info(
+                                "swing_scan_stale_bar sym=%s last_bar=%s today=%s",
+                                bare_sym,
+                                _last_bar,
+                                today,
+                            )
+                            daily_frames[bare_sym] = None
+                            return None
                         daily_frames[bare_sym] = df
                         return df
                     _swing_log.debug(
@@ -5372,7 +5626,21 @@ async def _swing_signal_scan_loop(
                     )
                     if _sebe.booked_partial:
                         await _swing_om.book_partial(_setid, 0.5, _selastc)
-                    if _sebe.exit:
+                    if _sebe.exit and _paper_exit_must_wait_for_open(_swing_om, now):
+                        # Decided on the close, after the market shut: a real broker can
+                        # only sell at the next open, so paper does the same.
+                        _queue_next_open_exit(
+                            _NEXT_OPEN_EXITS_PATH, _setid, _sesym, _sebe.reason, today
+                        )
+                        _swing_exit_state.pop(_setid, None)
+                        _swing_log.info(
+                            "swing_smart_exit_next_open symbol=%s tid=%s reason=%s close=%.2f",
+                            _sebare,
+                            _setid,
+                            _sebe.reason,
+                            _selastc,
+                        )
+                    elif _sebe.exit:
                         await _swing_om.force_exit(_setid, _selastc, _sebe.reason)
                         _swing_exit_state.pop(_setid, None)
                         _swing_log.info(
@@ -5610,7 +5878,10 @@ async def _swing_signal_scan_loop(
                             swing_day_set[_sn] = max(swing_day_set.get(_sn, 0), int(_r["n"]))
                     except Exception as _dce:
                         _swing_log.debug("swing_day_count_db_err err=%s", str(_dce)[:80])
-                swing_total = sum(swing_day_set.values())
+                # Paper swing own books (capital.json swing.paper_own_book_strategies) run
+                # on their own slots: never counted in, or capped by, the swing day caps.
+                _own_names = _swing_own_book_names(shared)
+                swing_total = sum(v for k, v in swing_day_set.items() if k not in _own_names)
                 _signals_seen: list[dict[str, Any]] = []
 
                 # Evaluate EVERY strategy's whole universe first, pool the candidates,
@@ -5628,7 +5899,7 @@ async def _swing_signal_scan_loop(
                     if _set_breadth is not None:
                         _set_breadth(_breadth_series)
 
-                    if strat_count >= max_swing_per_strategy:
+                    if strat_count >= max_swing_per_strategy and strategy_name not in _own_names:
                         _swing_log.info(
                             "swing_scan_strategy_skipped strategy=%s reason=daily_cap "
                             "placed_today=%d cap=%d",
@@ -5718,6 +5989,7 @@ async def _swing_signal_scan_loop(
                                 "sqs": _swing_sqs_shadow(
                                     shared, strategy_reg, strategy_name, bare_sym, df, sig
                                 ),
+                                "momentum": _momentum_126(df),
                             }
                         )
                         _pw = _strategy_priority_weight(
@@ -5780,6 +6052,15 @@ async def _swing_signal_scan_loop(
                 _next_cash_backlog: list[dict[str, Any]] = []
 
                 if True:  # scope guard — selection + execution below operate on the pool
+                    _own_pool = [c for c in _candidates if c["strategy_name"] in _own_names]
+                    _candidates = [c for c in _candidates if c["strategy_name"] not in _own_names]
+                    _own_accepted = await _select_own_book_candidates(
+                        shared,
+                        _own_pool,
+                        _own_names,
+                        max_new=max_swing_per_strategy,
+                        placed_today=swing_day_set,
+                    )
                     _accepted, _rejected = _select_top_candidates(
                         _candidates,
                         max_total=max(0, max_swing_per_day - swing_total),
@@ -5844,11 +6125,15 @@ async def _swing_signal_scan_loop(
 
                     # One at a time: _execute_swing_signal re-reads live cash before
                     # every single order, so each placement sees what the previous one
-                    # actually consumed.
+                    # actually consumed. Own-book picks go first and never meet the day
+                    # cap below, so the cap's carry-forward slice holds only pool picks.
+                    _n_own = len(_own_accepted)
+                    _accepted = _own_accepted + _accepted
                     for _acc_idx, c in enumerate(_accepted):
                         bare_sym, full_sym, sig = c["bare_sym"], c["full_sym"], c["sig"]
                         _cand_strategy = c["strategy_name"]
-                        if swing_total >= max_swing_per_day:
+                        _is_own = _acc_idx < _n_own
+                        if not _is_own and swing_total >= max_swing_per_day:
                             # None of the remaining candidates reached execution this
                             # cycle — the day's cap, not cash, stopped them. Carry any
                             # backlog-sourced ones forward unchanged: not a used retry.
@@ -5930,7 +6215,8 @@ async def _swing_signal_scan_loop(
                                 swing_day_set[_cand_strategy] = (
                                     swing_day_set.get(_cand_strategy, 0) + 1
                                 )
-                                swing_total += 1
+                                if not _is_own:
+                                    swing_total += 1
                                 _swing_log.info(
                                     "swing_signal_executed strategy=%s sym=%s dir=%s "
                                     "score=%.3f rr=%.2f filled=%s",
@@ -6134,6 +6420,169 @@ def _swing_sqs_shadow(
         return None
 
 
+_NEXT_OPEN_EXITS_PATH = _LOGS / "swing_next_open_exits.json"
+
+
+def _paper_exit_must_wait_for_open(monitor: Any, now: Any) -> bool:
+    """True for a PAPER position whose exit is decided while NSE equity is shut."""
+    if not bool(getattr(monitor, "_is_paper", False)):
+        return False
+    from src.market import sessions
+
+    return not (is_trading_day(now.date()) and sessions.is_regular_session(now, "nse_equity"))
+
+
+def _queue_next_open_exit(path: Path, tid: str, symbol: str, reason: str, day: Any) -> None:
+    """Persist a paper swing exit to be sold at the next session open (survives restarts)."""
+    import json as _j
+
+    try:
+        rows = _j.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    except Exception:
+        rows = []
+    rows = [r for r in rows if r.get("tid") != tid]
+    rows.append({"tid": tid, "symbol": symbol, "reason": reason, "decided": str(day)})
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(_j.dumps(rows, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+async def _process_next_open_exits(shared: dict[str, Any], path: Path, now: Any) -> None:
+    """Once NSE equity is open, sell every queued paper exit at the live price (the first
+    price after the open, as a paper AMO entry fills). A position already gone (its stop
+    filled at the open) is dropped. Rows whose sale failed stay queued."""
+    import json as _j
+
+    if not path.exists():
+        return
+    from src.market import sessions
+
+    if not (is_trading_day(now.date()) and sessions.is_regular_session(now, "nse_equity")):
+        return
+    rows = _j.loads(path.read_text(encoding="utf-8")) or []
+    monitors = [
+        s.get("order_monitor")
+        for s in (shared.get("stacks") or {}).values()
+        if s.get("order_monitor") is not None
+    ]
+    keep = []
+    for r in rows:
+        om = next((m for m in monitors if m.get(r["tid"]) is not None), None)
+        if om is None:
+            _swing_log.info("swing_next_open_exit_drop tid=%s reason=position_gone", r["tid"])
+            continue
+        try:
+            px = float((await om._broker.get_ltp([r["symbol"]])).get(r["symbol"], 0.0) or 0.0)
+        except Exception as exc:
+            px = 0.0
+            _swing_log.warning("swing_next_open_exit_ltp_err tid=%s err=%s", r["tid"], exc)
+        if px <= 0:
+            keep.append(r)
+            continue
+        await om.force_exit(r["tid"], px, r["reason"])
+        _swing_log.info(
+            "swing_next_open_exit_done tid=%s symbol=%s reason=%s price=%.2f decided=%s",
+            r["tid"],
+            r["symbol"],
+            r["reason"],
+            px,
+            r.get("decided"),
+        )
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(_j.dumps(keep, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _swing_own_book_names(shared: dict[str, Any]) -> set[str]:
+    """Swing own-book strategies (capital.json swing.paper_own_book_strategies) that run in
+    PAPER now. A live-mode strategy is never treated as an own book."""
+    crm_ctx = shared.get("crm_ctx")
+    slots = getattr(crm_ctx, "swing_own_book_slots", None) or {}
+    paper_mode = bool(shared.get("paper_mode", True))
+    return {n for n in slots if _resolve_is_paper(shared, crm_ctx, "swing", n, paper_mode)}
+
+
+def _momentum_126(df: Any) -> float | None:
+    """126-session close-to-close return at the last bar, or None without enough history."""
+    try:
+        if len(df) < 127:
+            return None
+        return float(df["close"].iloc[-1]) / float(df["close"].iloc[-127]) - 1.0
+    except Exception:
+        return None
+
+
+async def _select_own_book_candidates(
+    shared: dict[str, Any],
+    pool: list[dict[str, Any]],
+    names: set[str],
+    max_new: int,
+    placed_today: dict[str, int],
+) -> list[dict[str, Any]]:
+    """Fill each swing own book's free slots from its signals (hypothesis AC): strongest
+    126-session momentum first, ties by symbol, skipping any symbol already held or pending
+    in paper by ANY strategy (one-symbol rule). At most `max_new` buys a day per book
+    (`placed_today` = already placed), so one day's signals never fill it. Slots in use = the strategy's paper rows
+    not yet closed/rejected/cancelled (DB = truth). DB unavailable = no picks (fail closed)."""
+    if not pool:
+        return []
+    db = shared.get("db_pool")
+    crm_ctx = shared.get("crm_ctx")
+    slots = getattr(crm_ctx, "swing_own_book_slots", None) or {}
+    try:
+        rows = await db.fetch(  # type: ignore[union-attr]
+            "SELECT symbol, strategy_name FROM paper_trades "
+            "WHERE order_state NOT IN ('CLOSED','REJECTED','CANCELLED','TIMED_OUT')"
+        )
+    except Exception as exc:
+        _swing_log.error("swing_own_book_slots_unknown err=%s — no own-book entries", exc)
+        return []
+    held = {str(r["symbol"]).split(":")[-1] for r in rows}
+    out: list[dict[str, Any]] = []
+    for name in sorted(names):
+        in_use = sum(1 for r in rows if r["strategy_name"] == name)
+        free = max(0, int(slots.get(name, 0)) - in_use)
+        free = min(free, max(0, max_new - int(placed_today.get(name, 0))))
+        cands = sorted(
+            (c for c in pool if c["strategy_name"] == name),
+            key=lambda c: (
+                -(c.get("momentum") if c.get("momentum") is not None else -9.0),  # type: ignore[operator]
+                c["bare_sym"],
+            ),
+        )
+        picked: list[dict[str, Any]] = []
+        for c in cands:
+            if c["bare_sym"] in held:
+                _swing_log.info(
+                    "swing_own_book_skip strategy=%s sym=%s reason=already_held",
+                    name,
+                    c["bare_sym"],
+                )
+                continue
+            if len(picked) >= free:
+                _swing_log.info(
+                    "swing_own_book_skip strategy=%s sym=%s reason=no_free_slot_or_day_limit "
+                    "slots=%d in_use=%d",
+                    name,
+                    c["bare_sym"],
+                    slots.get(name, 0),
+                    in_use,
+                )
+                continue
+            picked.append(c)
+            held.add(c["bare_sym"])
+        _swing_log.info(
+            "swing_own_book_pick strategy=%s slots=%d in_use=%d signals=%d picked=%s",
+            name,
+            slots.get(name, 0),
+            in_use,
+            len(cands),
+            [f"{c['bare_sym']}({(c.get('momentum') or 0) * 100:.1f}%)" for c in picked],
+        )
+        out.extend(picked)
+    return out
+
+
 def _select_top_candidates(
     candidates: list[dict[str, Any]],
     *,
@@ -6269,9 +6718,28 @@ async def _execute_swing_signal(
             return None, entry, sl, target, "broker_equity_unavailable", []
         _sizing_ctx = broker_view(crm_ctx, _bkey)
         _avail_cash = _funds[1]
-    _intended = intraday_position_size(
-        entry, sl, swing_risk_cap(_risk_pct, _sizing_ctx), _avail_cash
-    )
+    _swing_cap = swing_risk_cap(_risk_pct, _sizing_ctx)
+    # capital.json swing.paper_own_book_strategies (PAPER only): fixed notional per
+    # position, bounded by its own per-trade loss cap. Skips min_qty_floor below.
+    _own_book: tuple[float, float, int] | None = None
+    if _is_paper:
+        from src.risk.budget import get_budget as _ob_budget
+        from src.risk.budget import get_current_equity as _ob_equity
+
+        _own_book = _ob_budget().swing.paper_own_book(strategy_name, _ob_equity())
+    if _own_book is not None:
+        _swing_cap = _own_book[1]
+    _intended = intraday_position_size(entry, sl, _swing_cap, _avail_cash)
+    if _own_book is not None and entry > 0:
+        _intended = min(_intended, int(_own_book[0] // entry))
+        _swing_log.info(
+            "swing_paper_own_book symbol=%s strategy=%s notional=%.0f loss_cap=%.0f qty=%d",
+            sym,
+            strategy_name,
+            _own_book[0],
+            _own_book[1],
+            _intended,
+        )
     if _intended <= 0:
         return None, entry, sl, target, "sizing_zero", []
 
@@ -6323,7 +6791,7 @@ async def _execute_swing_signal(
         shared.get("backtest_summary", {}).get(strategy_name, {}).get("passed", True)
     )
     # Post-fill cap must equal the cap this trade was sized with (see TradeRecord).
-    crm_signal.meta["max_risk_rupees"] = swing_risk_cap(_risk_pct, _sizing_ctx)
+    crm_signal.meta["max_risk_rupees"] = _swing_cap
     crm_ctx.current_equity = float(shared.get("current_equity", crm_ctx.current_equity))
     _refresh_options_risk_budget(crm_ctx)
     if strategy_name == "llm_swing_agent":
@@ -6359,7 +6827,14 @@ async def _execute_swing_signal(
                     "regime": shared.get("regime", "UNKNOWN"),
                     "entry_price": entry,
                     "stop_loss_pct": abs(entry - sl) / entry * 100 if entry else 0.0,
-                    "target_pct": abs(target - entry) / entry * 100 if entry else 0.0,
+                    # Trail-only strategies carry a placeholder target (USS requires
+                    # one); showing it made G9 reject a number the trade never uses.
+                    "target_pct": (
+                        None
+                        if strategy_name in _G9_TRAIL_ONLY_EXIT_PLANS
+                        else (abs(target - entry) / entry * 100 if entry else 0.0)
+                    ),
+                    "exit_plan": _G9_TRAIL_ONLY_EXIT_PLANS.get(strategy_name),
                     "strategy_health": shared.get("health_scores", {}).get(
                         strategy_name, "HEALTHY"
                     ),
@@ -6437,6 +6912,26 @@ async def _execute_swing_signal(
             (_verdict or {}).get("attempts"),
         )
 
+    from src.risk.qty_floor import apply_qty_floor, daily_trend_inputs, load_qty_floor
+
+    # min_qty_floor: re-size after the LLM verdict is in meta. Never refuses a trade.
+    # Not for a paper own book: its size is its fixed notional.
+    if _own_book is None and load_qty_floor("swing", _is_paper) is not None:
+        _fl_dma, _fl_sq = await daily_trend_inputs(shared.get("ohlcv_repo"), sym, entry, direction)
+        if _fl_sq is not None:
+            crm_signal.meta.setdefault("setup_quality_score", _fl_sq)
+        apply_qty_floor(
+            crm_signal,
+            segment="swing",
+            is_paper=_is_paper,
+            entry=entry,
+            sl=sl,
+            equity=_sizing_ctx.current_equity,
+            available_funds=_avail_cash,
+            dma_mult=_fl_dma,
+            setup_q=_fl_sq,
+            log=_swing_log,
+        )
     try:
         decision = crm.evaluate(crm_signal, crm_ctx)
     except Exception as exc:
@@ -6673,6 +7168,22 @@ async def _execute_swing_signal(
                 sym,
                 result.agent_trade_id,
             )
+            if result.state in (OrderState.SUBMITTED, OrderState.OPEN):
+                from src import notifications as _ntf
+                from src.notifications.events import Segment as _Seg
+
+                _ntf.notify(
+                    _ntf.EventKind.ORDER_WAITING,
+                    is_paper=bool(getattr(lifecycle, "_is_paper", True)),
+                    agent_trade_id=result.agent_trade_id,
+                    symbol=sym.split(":")[-1],
+                    segment=_Seg.SWING,
+                    dedupe_key=f"waiting:{result.agent_trade_id}",
+                    strategy=strategy_name,
+                    direction=direction,
+                    qty=qty,
+                    price=entry,
+                )
         return None, entry, sl, target, "not_filled", _gates
     except Exception as exc:
         _swing_log.error("swing_lifecycle_err sym=%s err=%s", sym, exc)
@@ -6800,6 +7311,30 @@ async def _recently_exited_symbols(pool: Any, days: int) -> set[str]:
     return {r["sym"] for r in rows}
 
 
+def _swing_held_symbols(shared: dict[str, Any], strategy_name: str) -> set[str]:
+    """Bare symbols `strategy_name`'s own mode (paper or live) already holds or has an open order
+    in -- the same set _execute_swing_signal refuses as "already_held". Used to take them off the
+    LLM's menu: earlier all 3 of the day's picks were names already in the book, so the
+    agent's whole day was spent re-proposing positions it could never add to. Execution's own
+    check stays the authority; an empty set here only means the menu is not filtered."""
+    is_paper = _resolve_is_paper(
+        shared, shared.get("crm_ctx"), "swing", strategy_name, bool(shared.get("paper_mode", True))
+    )
+    if is_paper:
+        stack = _pick_stack(shared, True)
+        om = stack["order_monitor"] if stack else shared.get("order_monitor")
+    else:
+        stack, _ = _live_stack_or_reject(shared, strategy_name, "swing")
+        om = stack["order_monitor"] if stack else None
+    om_syms = {p.symbol.split(":")[-1] for p in om.get_monitored()} if om is not None else set()
+    held = shared.get("held_symbols_paper" if is_paper else "held_symbols_live")
+    if held is None:
+        held = shared.get("held_symbols") or set()
+    if not is_paper:
+        held = held | _unloaded_brokers_tracked_symbols(shared)
+    return om_syms | {s.split(":")[-1] for s in held}
+
+
 @strategy_logged(fixed="llm_swing_agent")
 async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
     """LLM swing agent — once-daily pre-market reasoning pass (src/strategies/llm_swing/).
@@ -6897,6 +7432,30 @@ async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> N
             await asyncio.sleep(300.0)
             continue
 
+        from src.strategies.llm_swing.pipeline import swing_breadth_blocked
+
+        _breadth = shared.get("breadth_above_200dma")
+        if swing_breadth_blocked(gcfg.get("min_breadth_pct"), _breadth):
+            # Same shape as the regime block: no LLM call, nothing booked, re-checked every 5 min.
+            # Unknown breadth blocks too (fail closed). Exits / open positions never affected.
+            _bb_key = (today.isoformat(), None if _breadth is None else round(_breadth, 3))
+            if shared.get("_swing_breadth_block_logged") != _bb_key:
+                shared["_swing_breadth_block_logged"] = _bb_key
+                from src.strategies.llm_intraday.funnel import funnel_log as _bb_log
+
+                _bb_log(
+                    _swing_log,
+                    agent="llm_swing_agent",
+                    stage="call_sent",
+                    outcome="blocked",
+                    reason="breadth_unknown" if _breadth is None else "breadth_below_min",
+                    breadth_pct="unknown" if _breadth is None else f"{100 * _breadth:.1f}",
+                    min_breadth_pct=gcfg.get("min_breadth_pct"),
+                    note="no new swing entries; no LLM call; re-checked every 5 min",
+                )
+            await asyncio.sleep(300.0)
+            continue
+
         # Hard daily cap on swing LLM calls SENT, from config/global.json
         # llm_swing.max_calls_per_day. Counted from llm_call_log, which is
         # written BEFORE each call, so a call killed mid-flight still counts and a restart
@@ -6935,6 +7494,7 @@ async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> N
                 build_market_context,
                 mechanical_score,
                 run_daily_reasoning,
+                swing_run_decision,
             )
             from src.strategies.llm_swing.pipeline import (
                 build_symbol_features as build_swing_features,
@@ -6984,11 +7544,17 @@ async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> N
                 _swing_log.error("llm_swing_recent_exit_lookup_failed err=%s", str(_rex)[:120])
                 _recent_exits = set()
             rs_top20, _cooled = exclude_recent_exits(set(rs_top20), _recent_exits)
+            # Same drop for names already held: offering them only burns a pick slot on an
+            # idea execution must refuse as already_held (no averaging into an open position).
+            rs_top20, _held_dropped = exclude_recent_exits(
+                rs_top20, _swing_held_symbols(shared, "llm_swing_agent")
+            )
             _swing_log.info(
-                "llm_swing_menu candidates=%d excluded_recent_exit=%s cooldown_days=%d "
-                "rule=leaders_not_exited_in_last_cooldown_days",
+                "llm_swing_menu candidates=%d excluded_recent_exit=%s excluded_held=%s "
+                "cooldown_days=%d rule=leaders_not_held_and_not_exited_in_last_cooldown_days",
                 len(rs_top20),
                 _cooled or "-",
+                _held_dropped or "-",
                 _cool_days,
             )
             for sym in rs_top20:
@@ -7181,9 +7747,11 @@ async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> N
                     _swing_log,
                     agent="llm_swing_agent",
                     stage="execution",
-                    outcome="placed"
-                    if agent_trade_id is not None
-                    else ("resting" if reason == "not_filled" else "refused"),
+                    outcome=(
+                        "placed"
+                        if agent_trade_id is not None
+                        else ("resting" if reason == "not_filled" else "refused")
+                    ),
                     symbol=cand.symbol,
                     reason=str(reason),
                     blocked_by=_blk_txt,
@@ -7194,9 +7762,11 @@ async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> N
                     day=today.isoformat(),
                     agent="llm_swing_agent",
                     stage="execution",
-                    outcome="placed"
-                    if agent_trade_id is not None
-                    else ("resting" if reason == "not_filled" else "refused"),
+                    outcome=(
+                        "placed"
+                        if agent_trade_id is not None
+                        else ("resting" if reason == "not_filled" else "refused")
+                    ),
                     symbol=cand.symbol,
                     reason=str(reason),
                     detail=(
@@ -7249,12 +7819,10 @@ async def _llm_swing_scan_loop(shared: dict[str, Any], stop: asyncio.Event) -> N
             # it out of has_run_today() so the day is correctly retried, bounded, rather
             # than either looping forever (the old bug) or being mistaken for a real
             # "nothing to do today" verdict.
-            final_decision = (
-                "llm_failed"
-                if result.raw_llm_response is None
-                else "traded"
-                if any_traded
-                else ("all_blocked" if result.candidates else "no_trade_today")
+            final_decision = swing_run_decision(
+                result.raw_llm_response is not None,
+                any_traded,
+                [str(c["outcome_reason"]) for c in executed_candidates],
             )
             _session_window = (
                 "market_hours"
@@ -7997,6 +8565,128 @@ async def _llm_intraday_agent_loop(shared: dict[str, Any], stop: asyncio.Event) 
         await asyncio.sleep(30.0)
 
 
+async def _vol_fade_bars_ready(
+    shared: dict[str, Any], now: Any, minute: int, universe: list[str], min_share: float
+) -> tuple[bool, int]:
+    """(ready, stocks in): NIFTY 50 and `min_share` of `universe` have today's decision bar.
+
+    The 5m refresh takes ~3 min for the whole universe and the build ~2.5 min, so a build
+    started on NIFTY's bar alone comes back short and burns the window."""
+    from datetime import timedelta
+
+    repo = shared.get("ohlcv_repo")
+    if repo is None or not universe:
+        return False, 0
+    bar_ts = now.replace(hour=9, minute=15, second=0, microsecond=0) + timedelta(minutes=minute)
+    have = await repo.symbols_with_bar(["NIFTY 50", *universe], "5m", bar_ts)
+    n = len(have - {"NIFTY 50"})
+    return "NIFTY 50" in have and n >= min_share * len(universe), n
+
+
+async def _vol_fade_tick(shared: dict[str, Any], cfg: dict[str, Any], now: Any, log: Any) -> None:
+    """Run the vol-fade book at most once per trading day (restart-safe via its journal)."""
+    from src.llm.providers import make_background_llm_client
+    from src.strategies.llm_trader import vol_fade_runner as _vfr
+    from src.strategies.llm_trader.vol_fade import load_model as _vf_model
+    from src.strategies.uss.compiler import Signal
+    from src.strategies.uss.schema import Direction
+
+    day = now.date().isoformat()
+    if shared.get("_vol_fade_done") == day:
+        return
+    if _vfr.already_ran(day):
+        shared["_vol_fade_done"] = day
+        return
+    hhmm = now.strftime("%H:%M:%S")
+    if hhmm < str(cfg.get("start_after", "11:30:15")):
+        return
+    if hhmm > str(cfg.get("deadline", "11:40:00")):
+        # Entering later than the tested 11:30 entry is a different trade -- skip the day.
+        log.warning("vol_fade_skipped_deadline day=%s now=%s", day, hhmm)
+        shared["_vol_fade_done"] = day
+        return
+    model = _vf_model()
+    universe = sorted({str(s).split(":")[-1] for s in (shared.get("watchlist") or [])})
+    min_share = float(cfg.get("min_ready_share", 0.8))
+    ready, n_in = await _vol_fade_bars_ready(
+        shared, now, int(model["decision_minute"]), universe, min_share
+    )
+    if not ready:
+        log.info(
+            "vol_fade_waiting_bars day=%s now=%s in=%d universe=%d", day, hhmm, n_in, len(universe)
+        )
+        return
+    # Out-of-process build: ~500 x compute_features would stall this event loop (measured
+    # up to 2 s even threaded) and delay the order monitor's stop checks.
+    rows = await _vfr.build_rows_subprocess(
+        universe,
+        day,
+        int(model["decision_minute"]),
+        int(cfg.get("history_bars", 5000)),
+        float(cfg.get("build_timeout_s", 300)),
+        _vfr.JOURNAL.parent / "tmp",
+    )
+    if len(rows) < min_share * max(len(universe), 1):
+        log.info("vol_fade_waiting_rows ready=%d universe=%d", len(rows), len(universe))
+        return
+    records = await _vfr.run_once(
+        shared,
+        now,
+        model,
+        cfg,
+        rows,
+        _execute_intraday_signal,
+        lambda e, s, t: Signal(_vfr.STRATEGY, Direction.SHORT, e, s, t),
+        make_background_llm_client("vol_fade_veto"),
+    )
+    shared["_vol_fade_done"] = day
+    log.info(
+        "vol_fade_book_done day=%s universe_rows=%d picks=%s",
+        day,
+        len(rows),
+        [(r["symbol"], r["result"]) for r in records],
+    )
+
+
+async def _llm_trader_vol_fade_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """Vol-fade SHORT book (the design notes), paper by registry.
+
+    Gated by the "llm_trader_vol_fade" registry entry (strategy_registry.get() is not None)
+    AND config/global.json llm_trader_vol_fade.enabled. On a trading day, once the 11:25 bar
+    is in for min_ready_share of the universe, builds the book ONCE (src/strategies/llm_trader/vol_fade_runner.py) and routes
+    each pick through _execute_intraday_signal (CRM G0-G10). Positions ride their protective
+    stop to the 15:10 MIS square-off -- its spec sets breakeven_at_r=99 so no global
+    breakeven/trail profile is injected."""
+    from datetime import datetime as _ddt
+    from zoneinfo import ZoneInfo as _dZI
+
+    _tz = _dZI("Asia/Kolkata")
+    _llog = get_logger("intraday")
+    while not stop.is_set():
+        try:
+            strategy_reg = shared.get("strategy_registry")
+            cfg = _cfg("global").get("llm_trader_vol_fade", {})
+            now = _ddt.now(_tz)
+            if (
+                strategy_reg is not None
+                and strategy_reg.get("llm_trader_vol_fade") is not None
+                and cfg.get("enabled", False)
+                and is_trading_day(now.date())
+            ):
+                await _vol_fade_tick(shared, cfg, now, _llog)
+        except Exception as exc:
+            _llog.error("vol_fade_loop_err err=%s", exc)
+        try:  # record-only book stop: its own guard so it can never disturb the book above
+            from src.strategies.llm_trader import book_stop as _vf_book_stop
+
+            _bcfg = _cfg("global").get("llm_trader_vol_fade", {})
+            if _bcfg.get("enabled", False) and is_trading_day(_ddt.now(_tz).date()):
+                await _vf_book_stop.record_tick(shared, _ddt.now(_tz), _bcfg)
+        except Exception as exc:
+            _llog.error("vol_fade_book_stop_err err=%s", exc)
+        await asyncio.sleep(20.0)
+
+
 class _CausalInsightRepo:
     """Adapts LearningRepository to CausalMemory's InsightRepository protocol.
 
@@ -8303,7 +8993,7 @@ async def _gap_risk_loop(
                                 )
                                 if _frac > 0:
                                     await order_monitor.book_partial(
-                                        _pos.agent_trade_id, _frac, _gltp
+                                        _pos.agent_trade_id, _frac, _gltp, profit=False
                                     )
                             _log.warning(
                                 "gap_risk_exit symbol=%s action=%s suggested_qty=%d",
@@ -8480,64 +9170,81 @@ async def _monitoring_loop_25(
         await asyncio.sleep(3600.0)  # hourly
 
 
-async def _weekly_pnl_loop(
-    shared: dict[str, Any],
-    halt_after: int,
-    stop: asyncio.Event,
-) -> None:
+async def _weekly_pnl_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """Every 5 min: live losing-run halt + paper losing-week warning, from the DB.
+
+    risk.json live_loss_halt (re-read each pass, so the master switch needs no restart):
+    closed LIVE trades over lookback_days losing >= max_loss_pct_of_equity set
+    halt_trading_weeks on the shared CRMContext, which G2 applies to live signals only.
+    Paper never halts; cost_tracking.paper_warn_after_negative_weeks is a warning.
+    earlier: 4 negative weeks of the in-memory closed_trades list, paper and
+    live mixed, halting both, and reaching CRM only via _crm_loop's per-signal sync.
+    On any error the previous halt state is kept. Writes logs/weekly_pnl.json.
     """
-    Aggregate weekly net P&L from closed_trades; count consecutive negative weeks.
-    Sets shared['halt_trading_weeks'] = True when count >= halt_after_negative_weeks.
-    Writes logs/weekly_pnl.json hourly.
-    """
-    from datetime import datetime as _dt
+    from src.risk.live_loss_halt import live_loss_halted, weekly_streak
 
     _weekly_log = _LOGS / "weekly_pnl.json"
+    _prev: bool | None = None
 
     while not stop.is_set():
         try:
-            trades = shared.get("closed_trades", [])
-            weekly: dict[str, float] = {}
-            for t in trades:
-                ts = str(t.get("exit_ts", ""))[:10]
-                try:
-                    d = _dt.fromisoformat(ts).isocalendar()
-                    key = f"{d.year}-W{d.week:02d}"
-                    weekly[key] = weekly.get(key, 0.0) + float(t.get("net_pnl", 0.0))
-                except Exception:
-                    continue
+            cfg = json.loads((_CONFIG / "risk.json").read_text(encoding="utf-8"))
+            halt_cfg = cfg["live_loss_halt"]
+            enabled = bool(halt_cfg["enabled"])
+            days = int(halt_cfg["lookback_days"])
+            max_pct = float(halt_cfg["max_loss_pct_of_equity"])
+            warn_after = int(cfg["cost_tracking"]["paper_warn_after_negative_weeks"])
+            pool = shared["db_pool"]
+            live_pnl = float(
+                await pool.fetchval(
+                    "SELECT COALESCE(SUM(pnl_realized), 0) FROM trades"
+                    " WHERE order_state = 'CLOSED'"
+                    " AND exit_timestamp >= now() - make_interval(days => $1)",
+                    days,
+                )
+            )
+            equity = float(shared.get("current_equity") or 0.0)
+            halted = live_loss_halted(enabled, live_pnl, equity, max_pct)
+            paper_weeks, paper_streak = weekly_streak(
+                await _fetch_closed_trades_from_db(pool, mode="paper")
+            )
 
-            consecutive_negative = 0
-            for wk in sorted(weekly.keys(), reverse=True):
-                if weekly[wk] < 0:
-                    consecutive_negative += 1
-                else:
-                    break
-
-            should_halt = consecutive_negative >= halt_after
-            shared["halt_trading_weeks"] = should_halt
-            shared["consecutive_negative_weeks"] = consecutive_negative
+            shared["halt_trading_weeks"] = halted
+            shared["consecutive_negative_weeks"] = paper_streak
+            if shared.get("crm_ctx") is not None:
+                shared["crm_ctx"].halt_trading_weeks = halted
             _weekly_log.write_text(
                 json.dumps(
                     {
-                        "weeks": weekly,
-                        "consecutive_negative": consecutive_negative,
-                        "halt_threshold": halt_after,
-                        "halted": should_halt,
+                        "halt_enabled": enabled,
+                        "halted": halted,
+                        "lookback_days": days,
+                        "max_loss_pct": max_pct,
+                        "live_pnl_window": round(live_pnl, 2),
+                        "live_loss_limit": round(equity * max_pct / 100.0, 2),
+                        "paper_weeks": paper_weeks,
+                        "paper_consecutive_negative": paper_streak,
+                        "paper_warn_threshold": warn_after,
+                        "paper_warning": paper_streak >= warn_after,
                     },
                     indent=2,
                 ),
                 encoding="utf-8",
             )
-            if should_halt:
-                _log.critical(
-                    "halt_after_negative_weeks consecutive=%d >= threshold=%d",
-                    consecutive_negative,
-                    halt_after,
+            if halted != _prev:
+                (_log.critical if halted else _log.info)(
+                    "live_loss_halt halted=%s enabled=%s live_pnl_%dd=%.0f limit=%.0f equity=%.0f",
+                    halted,
+                    enabled,
+                    days,
+                    live_pnl,
+                    equity * max_pct / 100.0,
+                    equity,
                 )
+                _prev = halted
         except Exception as exc:
             _log.warning("weekly_pnl_loop_error err=%s", exc)
-        await asyncio.sleep(3600.0)
+        await asyncio.sleep(300.0)
 
 
 async def _sanity_watchdog_loop(broker: Any, shared: dict[str, Any], stop: asyncio.Event) -> None:
@@ -8598,13 +9305,58 @@ async def _sanity_watchdog_loop(broker: Any, shared: dict[str, Any], stop: async
             _log.warning("sanity_watchdog_error err=%s", exc)
 
 
+# The incident write is a DB call made before the equity and risk budget are refreshed; under
+# pool starvation it must not hold that refresh up.
+_DRIFT_INCIDENT_TIMEOUT_S = 5.0
+
+
+async def _record_capital_drift_incident(sup_repo: Any, critical: bool, reason: str) -> None:
+    """Write (or refresh) the OPEN CAPITAL_DRIFT runtime_incident. Never raises; gives up after
+    _DRIFT_INCIDENT_TIMEOUT_S."""
+    if sup_repo is None:
+        return
+    try:
+        await asyncio.wait_for(
+            sup_repo.open_incident(
+                dedup_key="capital_drift",
+                invariant_id="CAPITAL_DRIFT",
+                severity="CRITICAL" if critical else "WARNING",
+                message=reason,
+            ),
+            _DRIFT_INCIDENT_TIMEOUT_S,
+        )
+    except Exception as _inc_exc:  # includes TimeoutError
+        _log.warning(
+            "capital_drift_incident_write_failed err=%s", _inc_exc or type(_inc_exc).__name__
+        )
+
+
+async def _resolve_capital_drift_incident(sup_repo: Any) -> None:
+    """Resolve the OPEN CAPITAL_DRIFT runtime_incident. Never raises; gives up after
+    _DRIFT_INCIDENT_TIMEOUT_S."""
+    if sup_repo is None:
+        return
+    try:
+        await asyncio.wait_for(
+            sup_repo.resolve_incident("capital_drift"), _DRIFT_INCIDENT_TIMEOUT_S
+        )
+    except Exception as _inc_exc:  # includes TimeoutError
+        _log.warning(
+            "capital_drift_incident_resolve_failed err=%s", _inc_exc or type(_inc_exc).__name__
+        )
+
+
 async def _equity_loop(
     broker: Any, shared: dict[str, Any], alert_manager: Any, stop: asyncio.Event
 ) -> None:
     """Fetch broker margins every 60 s, reconcile vs DB equity, update shared state."""
     from src.risk.capital_truth import CapitalSnapshot, ReconcileStatus, reconcile_capital
 
+    # True at boot: a capital_drift row left OPEN by a previous process is closed by the
+    # first OK tick (resolve_incident is idempotent when nothing is OPEN).
+    _drift_open = True
     while not stop.is_set():
+        tick("_equity_loop")
         try:
             margin = await broker.get_margins()
             broker_equity = float(margin.equity)
@@ -8624,22 +9376,22 @@ async def _equity_loop(
                         AlertTier.CRITICAL, rec.reason, source="capital_truth"
                     )
                 # Raise DB incident so the supervisor log has a record
-                _sup_repo = shared.get("supervisor_repo")
-                if _sup_repo is not None:
-                    try:
-                        await _sup_repo.open_incident("CAPITAL_DRIFT", rec.reason)
-                    except Exception as _inc_exc:
-                        _log.warning("capital_drift_incident_write_failed err=%s", _inc_exc)
+                await _record_capital_drift_incident(
+                    shared.get("supervisor_repo"), True, rec.reason
+                )
+                _drift_open = True
             else:
                 shared["capital_critical"] = False
                 if rec.status == ReconcileStatus.RECONCILE:
                     _log.warning("capital_reconcile %s", rec.reason)
-                    _sup_repo = shared.get("supervisor_repo")
-                    if _sup_repo is not None:
-                        try:
-                            await _sup_repo.open_incident("CAPITAL_DRIFT", rec.reason)
-                        except Exception as _inc_exc:
-                            _log.warning("capital_drift_incident_write_failed err=%s", _inc_exc)
+                    await _record_capital_drift_incident(
+                        shared.get("supervisor_repo"), False, rec.reason
+                    )
+                    _drift_open = True
+                elif _drift_open:
+                    # Drift back inside threshold: close the OPEN incident.
+                    await _resolve_capital_drift_incident(shared.get("supervisor_repo"))
+                    _drift_open = False
             shared["current_equity"] = broker_equity
             shared["available_cash"] = float(margin.available_cash)
             # Keep config/capital.json's shared risk pool (src/risk/budget.py) in
@@ -8689,6 +9441,7 @@ async def _fetch_live_stack_equity(shared: dict[str, Any], key: str, broker: Any
                 f"Equity fetch failed for live broker {stack_broker(key) or key}: NO new "
                 f"entries on it until a fetch succeeds ({str(exc)[:120]})",
                 source=f"broker_equity_fetch_failed:{key}",
+                display={"mode": "LIVE"},
                 tier="CRITICAL",
                 dedupe_seconds=3600,
             )
@@ -8737,6 +9490,7 @@ async def _persisted_equity_baseline(pool: Any, key: str, equity: float) -> floa
                 f"Drawdown baseline unavailable for live broker {stack_broker(key) or key}: NO "
                 f"new entries on it until it loads ({str(exc)[:120]})",
                 source=f"broker_equity_baseline_unavailable:{key}",
+                display={"mode": "LIVE"},
                 tier="CRITICAL",
                 dedupe_seconds=3600,
             )
@@ -9186,6 +9940,7 @@ async def _auto_close_ghost_trades(
                         f"ghost_trade_check {bare_symbol}: DB open but no matching broker exit "
                         "found — needs manual review",
                         source=f"ghost:{gap.agent_trade_id}",
+                        display={"mode": "LIVE"},
                     )
             continue
         exit_order = max(matches, key=lambda o: o.placed_at)
@@ -9342,6 +10097,7 @@ async def _closed_fill_sweep_loop(
     last_run = ""
     first = True
     while not stop.is_set():
+        tick("_closed_fill_sweep_loop")
         now = datetime.now(ZoneInfo("Asia/Kolkata"))
         today = now.strftime("%Y-%m-%d")
         due = _sessions.schedule_time("closed_fill_sweep")
@@ -9512,21 +10268,17 @@ async def _compute_regime_historical_accuracy(db_pool: Any) -> float:
     if db_pool is None:
         return 0.0
     try:
-        rows = await db_pool.fetch(
-            """
+        rows = await db_pool.fetch("""
             SELECT regime, created_at
               FROM market_regime_log
              WHERE regime IN ('STRONG_BULL','BULL','BEAR','STRONG_BEAR')
              ORDER BY created_at DESC LIMIT 60
-            """
-        )
-        candles = await db_pool.fetch(
-            """
+            """)
+        candles = await db_pool.fetch("""
             SELECT ts, close FROM ohlcv_candles
              WHERE symbol='NIFTY 50' AND timeframe='1d'
              ORDER BY ts
-            """
-        )
+            """)
     except Exception:
         return 0.0
     if not rows or len(candles) < 2:
@@ -9581,29 +10333,24 @@ async def _fetch_closed_trades_from_db(db_pool: Any, mode: str = "all") -> list[
         return []
     try:
         if mode == "live":
-            rows = await db_pool.fetch(
-                """
+            rows = await db_pool.fetch("""
                 SELECT id, agent_trade_id, strategy_name, pnl_realized, initial_sl, fill_price,
                        quantity, entry_timestamp, exit_timestamp, regime_at_entry, llm_confidence,
                        charges_taxes, partial_qty_booked
                   FROM trades
                  WHERE order_state = 'CLOSED' AND exit_timestamp IS NOT NULL
-                """
-            )
+                """)
         elif mode == "paper":
-            rows = await db_pool.fetch(
-                """
+            rows = await db_pool.fetch("""
                 SELECT id, agent_trade_id, strategy_name, pnl_realized, initial_sl, fill_price,
                        quantity, entry_timestamp, exit_timestamp, regime_at_entry, llm_confidence,
                        charges_taxes, partial_qty_booked
                   FROM paper_trades
                  WHERE order_state = 'CLOSED' AND exit_timestamp IS NOT NULL
                    AND exit_reason IS DISTINCT FROM 'manual_dup_entry_cleanup'
-                """
-            )
+                """)
         else:
-            rows = await db_pool.fetch(
-                """
+            rows = await db_pool.fetch("""
                 SELECT id, agent_trade_id, strategy_name, pnl_realized, initial_sl, fill_price,
                        quantity, entry_timestamp, exit_timestamp, regime_at_entry, llm_confidence,
                        charges_taxes, partial_qty_booked
@@ -9616,8 +10363,7 @@ async def _fetch_closed_trades_from_db(db_pool: Any, mode: str = "all") -> list[
                        charges_taxes, partial_qty_booked
                   FROM trades
                  WHERE order_state = 'CLOSED' AND exit_timestamp IS NOT NULL
-                """
-            )
+                """)
     except Exception as exc:
         _log.warning("closed_trades_db_fetch_failed err=%s", str(exc)[:160])
         return []
@@ -9646,9 +10392,9 @@ async def _fetch_closed_trades_from_db(db_pool: Any, mode: str = "all") -> list[
                 "entry_ts": _entry.isoformat() if _entry else "",
                 "exit_ts": _exit.isoformat() if _exit else "",
                 "regime_at_entry": r["regime_at_entry"] or "UNKNOWN",
-                "llm_confidence": float(r["llm_confidence"])
-                if r["llm_confidence"] is not None
-                else 0.5,
+                "llm_confidence": (
+                    float(r["llm_confidence"]) if r["llm_confidence"] is not None else 0.5
+                ),
             }
         )
     return out
@@ -9678,7 +10424,7 @@ async def _fetch_closed_options_from_db(db_pool: Any, mode: str = "all") -> list
                    opened_at, closed_at, entry_regime, is_paper
               FROM options_positions
              WHERE {where}
-            """
+            """,  # noqa: S608 -- where is built from constants only
         )
     except Exception as exc:
         _log.warning("closed_options_db_fetch_failed err=%s", str(exc)[:160])
@@ -9793,6 +10539,7 @@ async def _ensure_live_broker_for_open_positions(
                             f"Open live trade {tid} has invalid exec_broker {_b!r}; tracked "
                             "with kite. Fix the trade row.",
                             source="exec_broker_invalid",
+                            display={"mode": "LIVE"},
                             tier="CRITICAL",
                             dedupe_seconds=4 * 3600,
                         )
@@ -9930,6 +10677,7 @@ async def _report_orphaned_live_rows(db_pool: Any, stacks: Mapping[str, Any]) ->
                     f"Open live trades not monitored ({summary}): their broker has no live "
                     "stack. Exits/SL are not managed by the engine; check the broker.",
                     source="reseed_orphaned_live_rows",
+                    display={"mode": "LIVE"},
                     tier="CRITICAL",
                     dedupe_seconds=4 * 3600,
                 )
@@ -10023,6 +10771,103 @@ async def _reseed_order_monitor(
     return added
 
 
+# G9 sees the real exit for strategies whose spec target is only a placeholder
+# (strategies/builtin/<name>.json: 20R target, exits on the ATR trail). Text must
+# match the spec's exit_conditions.
+_G9_TRAIL_ONLY_EXIT_PLANS: dict[str, str] = {
+    "flat_resistance_breakout": (
+        "no fixed profit target; exits only on the initial stop or a 3x ATR(14) "
+        "trailing stop (trend-following, few large winners)"
+    ),
+}
+
+
+def _amo_valid_until(placed_at: Any) -> Any:
+    """Close of the first trading session an AMO placed at ``placed_at`` is valid for."""
+    from datetime import datetime as _dt
+    from datetime import timedelta as _td
+    from zoneinfo import ZoneInfo as _ZI
+
+    _ist = _ZI("Asia/Kolkata")
+    local = placed_at.astimezone(_ist)
+    close = _sessions.regular_close()
+    day = local.date()
+    if not is_trading_day(day) or local.time() >= close:
+        day += _td(days=1)
+    while not is_trading_day(day):
+        day += _td(days=1)
+    return _dt.combine(day, close, tzinfo=_ist)
+
+
+async def _expire_unfilled_amo(lifecycle: Any, db_pool: Any, r: Any) -> None:
+    """Close out a paper AMO that never filled in the session it was valid for."""
+    from src.execution.order_lifecycle import OrderState
+
+    tid = r["agent_trade_id"]
+    record = lifecycle._trades.get(tid)
+    if record is not None and record.state not in (OrderState.SUBMITTED, OrderState.OPEN):
+        return  # filled or already terminal in memory — never expire a live position
+    if tid in lifecycle.pending_entry_ids():
+        with contextlib.suppress(Exception):
+            await lifecycle._broker.cancel_order(str(r["broker_order_id"]))
+        lifecycle._pending_entry_ids.discard(tid)
+        with contextlib.suppress(Exception):
+            lifecycle.transition(tid, OrderState.CANCELLED)
+    await db_pool.execute(
+        "UPDATE paper_trades SET order_state='TIMED_OUT', exit_reason='AMO_EXPIRED_UNFILLED', "
+        "updated_at=NOW() WHERE agent_trade_id=$1 AND order_state IN ('SUBMITTED','OPEN') "
+        "AND fill_price IS NULL",
+        tid,
+    )
+    _log.warning(
+        "paper_amo_expired_unfilled tid=%s sym=%s strategy=%s placed=%s",
+        tid,
+        r["symbol"],
+        r["strategy_name"],
+        r["entry_timestamp"],
+    )
+
+
+# How long a placement may take before the reseed treats a known-but-unregistered entry as lost.
+_ENTRY_PLACING_GRACE_S = 60.0
+_reseed_timeout_tasks: set[Any] = set()
+
+
+def _utc_now() -> Any:
+    from datetime import UTC, datetime
+
+    return datetime.now(UTC)
+
+
+async def _stack_safety_nets(
+    stacks: Mapping[str, Any], pool: Any, shared: dict[str, Any], live_broker_name: str | None
+) -> None:
+    """Every 30 s, per stack: re-adopt positions and resting entries from the DB and flatten
+    untracked MIS. Each step stands alone -- one broker being down must not stop the others."""
+    for mode, stack in stacks.items():
+        scope = _reseed_scope(mode, stacks, live_broker_name)
+        try:
+            await _reseed_order_monitor(stack["order_monitor"], pool, stack_is_paper(mode), **scope)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("safety_net_position_reseed_failed stack=%s err=%r", mode, exc)
+        # After the reseed, so anything we own is tracked by now.
+        if not stack_is_paper(mode):
+            try:
+                await _flatten_untracked_mis_stack(stack, pool)
+            except Exception as exc:  # noqa: BLE001
+                _log.error("safety_net_mis_flatten_failed stack=%s err=%r", mode, exc)
+        try:
+            await _reseed_pending_entries(
+                stack["lifecycle"],
+                pool,
+                stack_is_paper(mode),
+                shared.get("order_types", {}),
+                **scope,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("safety_net_entry_reseed_failed stack=%s err=%r", mode, exc)
+
+
 async def _reseed_pending_entries(
     lifecycle: Any,
     db_pool: Any,
@@ -10031,6 +10876,7 @@ async def _reseed_pending_entries(
     broker_name: str | None = None,
     known_brokers: Sequence[str] | None = None,
     unfiltered_if_no_column: bool = False,
+    now: Any = None,
 ) -> int:
     """Re-register every DB-resting entry order for the per-cycle fill re-poll.
 
@@ -10057,7 +10903,8 @@ async def _reseed_pending_entries(
             db_pool,
             f"SELECT agent_trade_id, broker_order_id, symbol, exchange, direction, "  # noqa: S608
             f"quantity, intended_price, initial_sl, current_sl, initial_target, "
-            f"current_target, product, strategy_name, entry_timestamp FROM {table} "
+            f"current_target, product, strategy_name, entry_timestamp, sl_order_id, "
+            f"target_order_id FROM {table} "
             f"WHERE order_state IN ('SUBMITTED','OPEN') AND fill_price IS NULL",
             paper_mode,
             broker_name,
@@ -10071,9 +10918,39 @@ async def _reseed_pending_entries(
 
     already = lifecycle.pending_entry_ids()
     added = 0
+    if now is None:
+        from datetime import datetime as _dt_now
+        from zoneinfo import ZoneInfo as _ZI_now
+
+        now = _dt_now.now(_ZI_now("Asia/Kolkata"))
     for r in rows:
         tid = r["agent_trade_id"]
+        # Every paper swing (CNC) entry is restored into the paper broker after a restart
+        # and expired at the close of the session it was valid for (earlier for
+        # flat_resistance_breakout, widened to all swing strategies earlier).
+        # Migration 100 exempts the same rows from the 15-minute stale sweep.
+        _amo_scoped = (
+            paper_mode
+            and (r["product"] or "CNC").upper() in ("CNC", "DELIVERY")
+            and r["entry_timestamp"] is not None
+        )
+        if tid and _amo_scoped and now >= _amo_valid_until(r["entry_timestamp"]):
+            try:
+                await _expire_unfilled_amo(lifecycle, db_pool, r)
+            except Exception as exc:
+                _log.error("paper_amo_expire_err tid=%s err=%s", tid, str(exc)[:160])
+            continue
         if not tid or tid in already or not r["broker_order_id"]:
+            continue
+        # An entry being placed right now is in the lifecycle but not yet registered as
+        # pending: recreating it dropped its stop ids and re-tracked it .
+        _known = getattr(lifecycle, "_trades", None)
+        _existing = _known.get(tid) if isinstance(_known, dict) else None
+        if _existing is not None and (
+            _existing.is_terminal
+            or _existing.state == OrderState.FILLED
+            or (_utc_now() - _existing.last_transition_at).total_seconds() < _ENTRY_PLACING_GRACE_S
+        ):
             continue
         _dir = "BUY" if str(r["direction"] or "").lower() == "long" else "SELL"
         _qty = int(r["quantity"] or 0)
@@ -10102,6 +10979,23 @@ async def _reseed_pending_entries(
         record.entry_price = _entry
         record.sl_price = _sl
         record.target_price = _tgt
+        record.sl_order_id = str(r.get("sl_order_id") or "")
+        record.target_order_id = str(r.get("target_order_id") or "")
+        # The approved risk cap lived only in the in-memory place-time meta. Without
+        # it the post-fill reanchor falls back to the fixed operator cap and tightens
+        # a correctly-sized stop at fill (a few ticks wider on zero
+        # slippage). The risk CRM approved for this qty is entry-to-initial-stop.
+        _init_sl = float(r["initial_sl"] or 0.0)
+        if _entry > 0 and _init_sl > 0:
+            record.max_risk_rupees = abs(_entry - _init_sl) * _qty
+        if _amo_scoped:
+            # The paper order book is in-memory: without this the restarted paper
+            # broker has never heard of the order and the AMO can never fill.
+            _restore = getattr(lifecycle._broker, "restore_resting_order", None)
+            if _restore is None:
+                _log.warning("paper_amo_restore_unsupported tid=%s", tid)
+            else:
+                _restore(record.broker_order_id, record.order_request, _entry_ts)
         # SUBMITTED cannot transition straight to FILLED (VALID_TRANSITIONS), and a
         # resting AMO is precisely what comes back FILLED on the first poll after the
         # open — left at SUBMITTED, poll() would silently drop that fill. OPEN is the
@@ -10130,8 +11024,15 @@ async def _reseed_pending_entries(
             product=_product,
             entry_ts=_entry_ts.isoformat() if _entry_ts else "",
             strategy_name=r["strategy_name"] or "",
+            sl_order_id=record.sl_order_id,
+            target_order_id=record.target_order_id,
         )
         lifecycle.track_pending_entry(tid)
+        if _product.upper() in ("MIS", "INTRADAY"):
+            # The unfilled-entry timeout died with the old process.
+            _task = asyncio.create_task(lifecycle.cancel_entry_if_unfilled(tid, 20.0))
+            _reseed_timeout_tasks.add(_task)
+            _task.add_done_callback(_reseed_timeout_tasks.discard)
         added += 1
     if added:
         _log.warning("pending_entries_reseeded count=%d table=%s", added, table)
@@ -10171,8 +11072,11 @@ def _tracker_from_db_row(
     st = tracker._state
     st.sl = sl
     st.be_moved = (sl <= fill_price) if st.is_short else (sl >= fill_price)
-    _pp = r["partial_pnl_booked"] if "partial_pnl_booked" in r.keys() else None  # noqa: SIM118
-    st.partial_booked = bool(_pp)
+    # profit_partial_done, not partial_pnl_booked: a gap-risk trim also books partial
+    # P&L, and reading that as "profit partial taken" disarmed the 1.5R partial for
+    # good.
+    _ppd = r["profit_partial_done"] if "profit_partial_done" in r.keys() else None  # noqa: SIM118
+    st.partial_booked = bool(_ppd)
     return tracker
 
 
@@ -10219,7 +11123,8 @@ async def _reseed_swing_exit_state(shared: dict[str, Any]) -> int:
         try:
             rows = await db_pool.fetch(
                 f"SELECT agent_trade_id, symbol, direction, fill_price, "  # noqa: S608
-                f"initial_sl, partial_pnl_booked, current_sl, current_target, strategy_name, "
+                f"initial_sl, partial_pnl_booked, profit_partial_done, current_sl, "
+                f"current_target, strategy_name, "
                 f"entry_timestamp FROM {table} "
                 f"WHERE product = 'CNC' "
                 f"AND order_state NOT IN ('CLOSED','REJECTED','CANCELLED','TIMED_OUT') "
@@ -10427,7 +11332,8 @@ async def _reseed_intraday_exit_state(shared: dict[str, Any]) -> int:
         try:
             rows = await db_pool.fetch(
                 f"SELECT agent_trade_id, symbol, direction, fill_price, "  # noqa: S608
-                f"initial_sl, partial_pnl_booked, current_sl, current_target, strategy_name, "
+                f"initial_sl, partial_pnl_booked, profit_partial_done, current_sl, "
+                f"current_target, strategy_name, "
                 f"entry_timestamp FROM {table} "
                 f"WHERE product = 'MIS' "
                 f"AND order_state NOT IN ('CLOSED','REJECTED','CANCELLED','TIMED_OUT') "
@@ -10584,9 +11490,11 @@ def _swing_trace(
     _log.debug(
         "%s step=6_decision action=%s next=[%s]",
         head,
-        "NONE_MARKET_CLOSED(live checks paused until 09:15 IST; any HIT above fires on first open cycle)"
-        if phase == "market_closed"
-        else "see_step_3_4_results(HIT fires this cycle, NOT_HIT waits)",
+        (
+            "NONE_MARKET_CLOSED(live checks paused until 09:15 IST; any HIT above fires on first open cycle)"
+            if phase == "market_closed"
+            else "see_step_3_4_results(HIT fires this cycle, NOT_HIT waits)"
+        ),
         " | ".join(plan) or "none",
     )
 
@@ -10861,6 +11769,7 @@ async def _monitor_loop(
     _lat_ema = 0.0
     _actions_total = 0
     while not stop.is_set():
+        tick("_monitor_loop")
         try:
             _t0 = _time.monotonic()
             events = await order_monitor.cycle()
@@ -10908,9 +11817,11 @@ async def _monitor_loop(
                                     _tmpl.fill_price,
                                     _tmpl.current_sl,
                                     _tmpl.current_target,
-                                    _Dir.SHORT
-                                    if str(_tmpl.direction).lower() in ("short", "sell")
-                                    else _Dir.LONG,
+                                    (
+                                        _Dir.SHORT
+                                        if str(_tmpl.direction).lower() in ("short", "sell")
+                                        else _Dir.LONG
+                                    ),
                                 ),
                                 "tid": _tid,
                                 "symbol": _tmpl.symbol,
@@ -11156,7 +12067,8 @@ def _aggregate_strategy(
 ) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
     """Aggregate per-symbol results for ONE strategy into a summary row."""
     name = compiled.spec.meta.name
-    agg = engine._score(name, all_signals) if all_signals else None
+    intraday = compiled.spec.intraday is not None
+    agg = engine._score(name, all_signals, intraday) if all_signals else None
     row: dict[str, Any] = {
         "display_name": compiled.spec.meta.display_name,
         "direction": compiled.spec.meta.direction.value,
@@ -11702,6 +12614,7 @@ async def _options_structure_exit_loop(shared: dict[str, Any], stop: asyncio.Eve
     from src.options.structure_monitor import evaluate_structures
 
     while not stop.is_set():
+        tick("_options_structure_exit_loop")
         try:
             mode = _learning_mode("options_structure_exit_tracking")
             opt = shared.get("options")
@@ -12289,39 +13202,51 @@ async def _health_loop(
                                 message=f"Strategy {name} DEGRADED score={health.score:.0f}",
                             )
                         elif health.tier == HealthTier.SUSPENDED:
+                            # Pause BEFORE the incident write: open_incident raises when the
+                            # incident is already OPEN (every re-score, and after a restart),
+                            # which used to skip this line and leave a SUSPENDED strategy live.
+                            shared.setdefault("paused_strategies", set()).add(name)
                             await _sup_repo.open_incident(
                                 dedup_key=f"health_suspended_{name}",
                                 invariant_id="SH_SUSPENDED",
                                 severity="CRITICAL",
                                 message=f"Strategy {name} SUSPENDED score={health.score:.0f} — auto-paused",
                             )
-                            shared.setdefault("paused_strategies", set()).add(name)
                         elif health.tier in (HealthTier.HEALTHY, HealthTier.CAUTIOUS):
                             await _sup_repo.resolve_incident(f"health_degraded_{name}")
                             await _sup_repo.resolve_incident(f"health_suspended_{name}")
                             shared.get("paused_strategies", set()).discard(name)
                     except Exception as _ie:
-                        _log.warning(
-                            "health_incident_write_failed strategy=%s tier=%s err=%s: %s",
-                            name,
-                            health.tier,
-                            type(_ie).__name__,
-                            _ie,
-                        )
+                        if type(_ie).__name__ == "UniqueViolationError":
+                            # Incident already OPEN (uq_incidents_dedup_open) -- expected on
+                            # every 5-min re-score; nothing was lost.
+                            _log.debug(
+                                "health_incident_exists strategy=%s tier=%s", name, health.tier
+                            )
+                        else:
+                            _log.warning(
+                                "health_incident_write_failed strategy=%s tier=%s err=%s: %s",
+                                name,
+                                health.tier,
+                                type(_ie).__name__,
+                                _ie,
+                            )
                 # Alerts tab: say WHO suspended it, WHY (the numbers), and what unblocks it.
                 _sync_scan_alert(
                     shared,
                     f"health_suspended:{name}",
                     (
-                        "CRITICAL",
-                        f"{name} SUSPENDED by StrategyHealthMonitor (_health_loop): score "
-                        f"{health.score:.0f} < 20 from {health.trade_count} LIVE closed trades "
-                        f"(win rate {health.win_rate:.0%}, avg {health.avg_r}R, "
-                        f"{health.consecutive_losses} consecutive losses). CRM gate G6 blocks "
-                        "new entries until the score recovers to >= 60.",
-                    )
-                    if health.tier == HealthTier.SUSPENDED
-                    else None,
+                        (
+                            "CRITICAL",
+                            f"{name} SUSPENDED by StrategyHealthMonitor (_health_loop): score "
+                            f"{health.score:.0f} < 20 from {health.trade_count} LIVE closed trades "
+                            f"(win rate {health.win_rate:.0%}, avg {health.avg_r}R, "
+                            f"{health.consecutive_losses} consecutive losses). CRM gate G6 blocks "
+                            "new entries until the score recovers to >= 60.",
+                        )
+                        if health.tier == HealthTier.SUSPENDED
+                        else None
+                    ),
                 )
                 # §8.3 STRESSED → ask_mode=True
                 if health.tier == HealthTier.STRESSED:
@@ -12625,8 +13550,7 @@ async def _try_options_structure(
             )
         if _why is not None:
             _opt_log.warning(
-                "broker_route_rejected strategy=%s segment=options_buyer_first symbol=%s "
-                "reason=%s",
+                "broker_route_rejected strategy=%s segment=options_buyer_first symbol=%s reason=%s",
                 _OPTIONS_DESK_STRATEGY,
                 symbol,
                 _why,
@@ -12741,9 +13665,12 @@ async def _kite_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Event) 
     """
     import os
 
-    from src.brokers.kite_auth import auto_refresh, is_token_valid
+    from src.brokers.kite_auth import auto_refresh
+    from src.infrastructure.login_alerts import report_login
 
-    _CHECK_INTERVAL_SECONDS = 1800.0
+    # Same cadence as the dashboard's own check (api/server.py _AUTH_CHECK_INTERVAL_S): a
+    # token either side refreshes reaches the trading brokers within one interval.
+    _CHECK_INTERVAL_SECONDS = 300.0
 
     brokers = shared.get("kite_brokers") or (
         [shared["broker"]]
@@ -12756,19 +13683,27 @@ async def _kite_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Event) 
         _log.info("kite_token_refresh_loop_skipped reason=no_kite_credentials")
         return
 
+    # Pushed whenever the valid token differs from the one the brokers were last given, NOT
+    # only when this loop did the refresh itself. Found live earlier the dashboard (same
+    # process, shared os.environ/.env) refreshed the expired token first, so the old
+    # "is the env token valid?" check said yes and the trading brokers kept the dead token
+    # all session -- 68,814 failed calls, zero trades, while login health showed green.
+    pushed = ""
     while not stop.is_set():
         try:
-            api_key = os.environ.get("KITE_API_KEY", "")
-            token = os.environ.get("KITE_ACCESS_TOKEN", "")
-            if not is_token_valid(api_key, token):
-                _log.warning("kite_token_stale_refreshing")
-                new_token = await asyncio.to_thread(auto_refresh)
+            # Re-reads .env, checks the token with Kite, logs in headlessly when it is dead;
+            # returns a token Kite accepts right now.
+            token = await asyncio.to_thread(auto_refresh)
+            if token != pushed:
                 for b in brokers:
-                    b.set_access_token(new_token)
-                _log.info("kite_token_refreshed count=%d", len(brokers))
+                    b.set_access_token(token)
+                pushed = token
+                _log.info("kite_token_picked_up count=%d", len(brokers))
+            report_login("kite", True)
         except Exception as exc:  # noqa: BLE001 — one bad refresh must not kill the loop
             _log.warning("kite_token_refresh_failed err=%s", exc)
-        await asyncio.sleep(_CHECK_INTERVAL_SECONDS)
+            report_login("kite", False, type(exc).__name__)  # the text can echo typed secrets
+        await wake_sleep(shared, "_kite_token_refresh_loop", _CHECK_INTERVAL_SECONDS, stop)
 
 
 async def _angel_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
@@ -12779,38 +13714,23 @@ async def _angel_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Event)
     if not brokers:
         return
     from src.brokers import angel_one_auth  # only when Angel is in use (needs SmartApi)
+    from src.infrastructure.login_alerts import report_login
 
     while not stop.is_set():
         try:
             new_token = await asyncio.to_thread(angel_one_auth.auto_refresh)
             for b in brokers:
                 b.set_access_token(new_token)
+            report_login("angel_one", True)
         except Exception as exc:  # noqa: BLE001 — one bad refresh must not kill the loop
             _log.warning("angel_token_refresh_failed err=%s", exc)
-        await asyncio.sleep(1800.0)
+            report_login("angel_one", False, type(exc).__name__)
+        await wake_sleep(shared, "_angel_token_refresh_loop", 1800.0, stop)
 
 
-def _flattrade_headless_login(env_path: Path | None = None) -> str:
-    """HOOK ONLY -- where a future headless (TOTP) Flattrade login would plug in.
-
-    Deliberately not implemented and not called anywhere: Flattrade documents no headless
-    login and its terms 2(a)/2(e) rule out scripting auth.flattrade.in, so whether to build
-    one is an owner decision that is still pending. Until then the daily login is the manual
-    `python -m src.brokers.flattrade_auth` and _flattrade_token_refresh_loop only validates
-    and picks up the token it writes to .env."""
-    raise NotImplementedError(
-        "Flattrade headless login is not implemented (owner decision pending; ToS). "
-        "Run: python -m src.brokers.flattrade_auth"
-    )
-
-
-# How long after the operator's manual Flattrade login the running system picks the new
-# token up from .env. One UserDetails call per check, against a 200 calls/min API limit.
+# How often the token is checked: also how long a manual login takes to be picked up from
+# .env. One UserDetails call per check, against a 200 calls/min API limit.
 _FLATTRADE_CHECK_INTERVAL_SECONDS = 300.0
-# The "log in" alert is only useful when the operator can act on it before/while trading:
-# NSE trading days (weekends/holidays stay quiet, like the earlier quiet mode), from this
-# time until the regular close (config/market_hours.json).
-_FLATTRADE_ALERT_FROM_MINUTES = 8 * 60  # 08:00 IST
 
 
 def _flattrade_now() -> Any:
@@ -12821,29 +13741,20 @@ def _flattrade_now() -> Any:
     return datetime.now(ZoneInfo("Asia/Kolkata"))
 
 
-def _flattrade_alert_due(now: Any) -> bool:
-    """True on an NSE trading day between 08:00 IST and the regular close."""
-    mins = now.hour * 60 + now.minute
-    return is_trading_day(now.date()) and (
-        _FLATTRADE_ALERT_FROM_MINUTES <= mins <= _sessions.minutes(_sessions.regular_close())
-    )
-
-
 async def _flattrade_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
-    """Flattrade twin of _angel_token_refresh_loop, but it NEVER logs in (the daily login is
-    manual-assisted). Each check validates the token in .env (flattrade_auth.auto_refresh,
-    which re-reads .env, so a token written by the manual login is picked up without a
-    restart) and pushes a changed token to every Flattrade object via
+    """Flattrade twin of _angel_token_refresh_loop. Each check runs flattrade_auth.auto_refresh,
+    which validates the token in .env (re-read, so a manual login is picked up without a
+    restart), logs in with TOTP when it is dead (no answer = retried next check; at most 3 refusals a day;
+    see that module), and the
+    loop pushes a changed token to every Flattrade object via
     shared["flattrade_token_targets"] (router.set_provider_token("flattrade", .) for the
     market-data provider -- the router has no set_access_token -- and set_access_token for
-    a live Flattrade broker). An invalid/missing token raises one operator alert per IST day,
-    only on NSE trading days inside the alert window (_flattrade_alert_due); a valid check
-    re-arms it, so a session that dies again later the same day alerts again.
+    a live Flattrade broker). Each check's outcome goes to report_login (Alerts tab +
+    Telegram, once per day per outcome; see src/infrastructure/login_alerts.py).
 
     No-op when no Flattrade object was built (Flattrade is neither an eligible data provider
     nor a live strategy's broker) or when Flattrade has no credentials."""
     import os
-    from datetime import date
 
     targets = shared.get("flattrade_token_targets") or []
     if not targets:
@@ -12852,7 +13763,7 @@ async def _flattrade_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Ev
         from src.brokers import flattrade_auth
         from src.brokers.adapters.flattrade.client import FlattradeError
         from src.brokers.routing import broker_is_configured
-        from src.infrastructure import operator_alerts
+        from src.infrastructure.login_alerts import report_login
     except Exception as exc:  # noqa: BLE001 — the main gather would swallow this silently
         _log.error("flattrade_token_refresh_loop_disabled reason=import_failed err=%r", exc)
         return
@@ -12860,11 +13771,10 @@ async def _flattrade_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Ev
         _log.info("flattrade_token_refresh_loop_skipped reason=no_flattrade_credentials")
         return
     pushed = ""
-    alerted_on: date | None = None
     while not stop.is_set():
         try:
             token = await asyncio.to_thread(flattrade_auth.auto_refresh)
-            alerted_on = None  # valid again: a later expiry today must alert again
+            report_login("flattrade", True, now=_flattrade_now())
             if token != pushed:
                 for push in targets:
                     push(token)
@@ -12877,21 +13787,119 @@ async def _flattrade_token_refresh_loop(shared: dict[str, Any], stop: asyncio.Ev
                 "flattrade_token_invalid action='run python -m src.brokers.flattrade_auth' err=%s",
                 exc,
             )
-            now = _flattrade_now()
-            today = now.date()
-            if alerted_on != today and _flattrade_alert_due(now):
-                operator_alerts.raise_alert(
-                    "Flattrade session is not valid -- no Flattrade market data or orders "
-                    "until you log in: python -m src.brokers.flattrade_auth",
-                    source="flattrade_token_invalid",
-                    tier="CRITICAL",
-                    dedupe_seconds=0.0,  # once per IST day is enforced here
-                    push_title="FLATTRADE LOGIN NEEDED",
-                )
-                alerted_on = today
+            # auto_refresh keeps secrets out of its own messages, so the reason can be shown.
+            report_login("flattrade", False, str(exc)[:200], now=_flattrade_now())
         except Exception as exc:  # noqa: BLE001 — one bad check must not kill the loop
             _log.warning("flattrade_token_check_failed err=%s", exc)
-        await asyncio.sleep(_FLATTRADE_CHECK_INTERVAL_SECONDS)
+        await wake_sleep(
+            shared, "_flattrade_token_refresh_loop", _FLATTRADE_CHECK_INTERVAL_SECONDS, stop
+        )
+
+
+# How soon a triggered but unfilled Flattrade stop is re-priced.
+_FLATTRADE_STOP_WATCH_SECONDS = 5.0
+
+
+async def _flattrade_stop_watchdog_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """Keep Flattrade stop-market orders behaving like Kite's (see chase_triggered_stops).
+
+    No-op without a live Flattrade broker."""
+    from src.infrastructure import operator_alerts
+
+    brokers = shared.get("flattrade_stop_watchers") or []
+    if not brokers:
+        return
+    while not stop.is_set():
+        tick("_flattrade_stop_watchdog_loop")
+        try:
+            stuck = await brokers[0].chase_triggered_stops()  # one account, one order book
+            if stuck:
+                operator_alerts.raise_alert(
+                    f"Flattrade stop triggered but not filled, re-pricing: {', '.join(stuck)}",
+                    source="flattrade_stop_unfilled",
+                    display={"mode": "LIVE"},
+                    tier="CRITICAL",
+                    dedupe_seconds=300.0,
+                )
+        except Exception as exc:  # noqa: BLE001 — one bad read must not end the watch
+            _log.warning("flattrade_stop_watch_failed err=%s", exc)
+        await asyncio.sleep(_FLATTRADE_STOP_WATCH_SECONDS)
+
+
+# A trading broker with no price for this long during market hours raises a CRITICAL alert.
+_PRICE_FEED_BLIND_ALERT_S = 300.0
+_PRICE_FEED_PROBE = ["RELIANCE"]  # liquid NSE equity: always has a price in the session
+
+
+async def _price_feed_watchdog_check(
+    brokers: list[Any], state: dict[str, dict[str, Any]], *, now_s: float
+) -> None:
+    """Probe each trading broker's price feed once; CRITICAL alert (Alerts tab + Telegram) when one
+    has failed for _PRICE_FEED_BLIND_ALERT_S, INFO when it is back. Found live earlier every
+    price call failed all session while login health said OK, and nobody was told."""
+    from src.infrastructure import operator_alerts
+
+    for i, broker in enumerate(brokers):
+        name = f"{type(broker).__name__}#{i}"
+        st = state.setdefault(name, {"since": None, "alerted": False, "err": ""})
+        try:
+            ok = bool(await asyncio.wait_for(broker.get_ltp(_PRICE_FEED_PROBE), timeout=15.0))
+            err = "" if ok else "empty price reply"
+        except Exception as exc:  # noqa: BLE001 -- any failure is a blind feed
+            ok, err = False, str(exc)[:160]
+        if ok:
+            if st["alerted"]:
+                operator_alerts.raise_alert(
+                    f"Price feed back for {name}",
+                    source=f"price_feed_blind:{name}:back",
+                    display={"mode": "SYSTEM"},
+                    tier="INFO",
+                    dedupe_seconds=0.0,
+                )
+            st.update(since=None, alerted=False, err="")
+            continue
+        if st["since"] is None:
+            st["since"], st["err"] = now_s, err
+        blind_s = now_s - st["since"]  # type: ignore[operator]
+        if not st["alerted"] and blind_s >= _PRICE_FEED_BLIND_ALERT_S:
+            _log.error("price_feed_blind broker=%s minutes=%.0f err=%s", name, blind_s / 60, err)
+            operator_alerts.raise_alert(
+                f"NO LIVE PRICES from {name} for {blind_s / 60:.0f} min -- no entries, exits "
+                f"or P&L until fixed. Last error: {err}",
+                source=f"price_feed_blind:{name}",
+                display={"mode": "SYSTEM"},
+                tier="CRITICAL",
+                dedupe_seconds=0.0,
+            )
+            st["alerted"] = True
+
+
+async def _price_feed_watchdog_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """Runs _price_feed_watchdog_check every minute of the NSE regular session on trading days."""
+    import time
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    from src.market import sessions
+    from src.market.calendar import is_trading_day
+
+    candidates = [*(shared.get("kite_brokers") or []), shared.get("broker")]
+    brokers = list(
+        {id(b): b for b in candidates if b is not None and hasattr(b, "get_ltp")}.values()
+    )
+    if not brokers:
+        return
+    state: dict[str, dict[str, Any]] = {}
+    while not stop.is_set():
+        try:
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+            if is_trading_day(now.date()) and sessions.is_regular_session(now):
+                await _price_feed_watchdog_check(brokers, state, now_s=time.monotonic())
+            else:
+                state.clear()  # a new session starts clean
+        except Exception as exc:  # noqa: BLE001 -- the watchdog must never die
+            _log.warning("price_feed_watchdog_failed err=%s", exc)
+        await asyncio.sleep(60.0)
 
 
 async def _options_seller_vol_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
@@ -12929,6 +13937,13 @@ def _refresh_options_risk_budget(crm_ctx: Any) -> None:
     crm_ctx.max_intraday_loss_per_trade = _b.intraday.max_loss_per_trade_rupees(_eq)
     crm_ctx.max_intraday_shared_risk = _b.intraday.max_share_of_shared_risk_rupees(_eq)
     crm_ctx.max_intraday_daily_loss = _b.intraday.max_loss_per_day_rupees(_eq)
+    crm_ctx.paper_own_book_loss_cap = {
+        n: _eq * loss_pct / 100.0 for n, _, loss_pct in _b.intraday.paper_own_book_pct
+    }
+    crm_ctx.paper_own_book_loss_cap.update(
+        {n: _eq * loss_pct / 100.0 for n, _, loss_pct, _ in _b.swing.paper_own_book_pct}
+    )
+    crm_ctx.swing_own_book_slots = {n: m for n, _, _, m in _b.swing.paper_own_book_pct}
     if getattr(crm_ctx, "per_broker_equity", False):
         # Per-broker risk (system.per_broker_equity): the same capital.json percentages,
         # applied to each live broker's own equity and baseline. A broker without a fresh
@@ -12961,7 +13976,8 @@ async def _hosted_margin(shared: dict[str, Any], desk: Any, broker: Any, is_pape
 async def _hosted_options_step(
     shared: dict[str, Any], desk: Any, broker: Any, today: Any, now: Any, crm_ctx: Any
 ) -> None:
-    """Desk-hosted strategies' entry attempts: options_expiry_day (F2, legacy butterfly). Runs only
+    """Desk-hosted strategies' entry attempts: options_expiry_day (F2, legacy butterfly) and
+    nifty_weekly_iron_condor (AA, positional weekly condor). Each runs only
     when its registry entry is enabled AND its own options_settings block is enabled, in its own
     registry execution_mode."""
     from src.options import seller_settings as _ss
@@ -12974,6 +13990,7 @@ async def _hosted_options_step(
     vix: float | None = None
     for cfg, default_name, runner in (
         (_ss.expiry_day(), "options_expiry_day", desk.run_expiry_day_cycle),
+        (_ss.weekly_iron_condor(), "nifty_weekly_iron_condor", desk.run_weekly_iron_condor_cycle),
     ):
         name = str(cfg.get("registry_name", default_name))
         # earlier: both pre-checks below used to `continue` with ZERO logging --
@@ -13103,7 +14120,7 @@ def _options_desk_market_open(now: Any) -> bool:
     and closes positions off live quotes -- outside the session those are frozen, so any action
     is taken at a stale price (earlier: a condor closed at -RsN on a date roll, then
     two spreads opened at 00:10/00:15 against the same frozen chain)."""
-    return is_trading_day(now.date()) and _sessions.is_regular_session(now)
+    return is_trading_day(now.date()) and _sessions.is_regular_session(now, "nse_fo")
 
 
 async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
@@ -13134,30 +14151,31 @@ async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None
     _IST = _ZI("Asia/Kolkata")
 
     while not stop.is_set():
+        tick("_seller_desk_loop")
         try:
             _seg_ctx = shared.get("crm_ctx")
-            if _seg_ctx is not None and not _seg_ctx.segment_master_switch.get("options", True):
-                await asyncio.sleep(30)
-                continue
+            _seg_off = _seg_ctx is not None and not _seg_ctx.segment_master_switch.get(
+                "options", True
+            )
             _seg_autonomy = (
                 _seg_ctx.segment_autonomy_mode.get("options") if _seg_ctx is not None else None
             ) or "autonomous"
             _seg_shadow = bool(
                 _seg_ctx is not None and _seg_ctx.segment_shadow_mode.get("options", False)
             )
-            if _seg_autonomy == "manual" or _seg_shadow:
-                # Phase 1 limitation: SellerDesk.run_cycle() evaluates and places in
-                # one call with no dry-run/manual-approval-queue split, so "manual"
-                # and "shadow" for this engine both mean "skip the cycle entirely"
-                # (no new position opened) rather than true evaluate-and-log —
-                # unlike the equity/CRM path above where shadow signals still run
-                # through full G0-G10 evaluation and get logged as crm_shadow_skip.
-                if _seg_shadow:
-                    _opt_log.info(
-                        "seller_desk_shadow_skip universe=%s", _seller_settings.universe_indices()
-                    )
-                await asyncio.sleep(30)
-                continue
+            # Pausing the segment stops NEW positions only: the sweeps below still run so
+            # open ones keep their stops, targets and expiry handling.
+            _entries_paused = _seg_off or _seg_autonomy == "manual" or _seg_shadow
+            # Phase 1 limitation: SellerDesk.run_cycle() evaluates and places in
+            # one call with no dry-run/manual-approval-queue split, so "manual"
+            # and "shadow" for this engine both mean "skip the cycle entirely"
+            # (no new position opened) rather than true evaluate-and-log —
+            # unlike the equity/CRM path above where shadow signals still run
+            # through full G0-G10 evaluation and get logged as crm_shadow_skip.
+            if _entries_paused and _seg_shadow:
+                _opt_log.info(
+                    "seller_desk_shadow_skip universe=%s", _seller_settings.universe_indices()
+                )
             seller = shared.get("seller_options")
             if seller and seller.get("desk") is not None:
                 desk = seller["desk"]
@@ -13172,6 +14190,11 @@ async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None
                         await asyncio.sleep(300.0)
                         continue
                     calendar = load_expiry_calendar()
+                    # OPTIONS KILL SWITCH: fresh block state before this cycle's entries (the 10 s options
+                    # loop refreshes too; this keeps a desk entry from riding a stale cache).
+                    from src.options import options_kill_switch as _kill_switch
+
+                    await _kill_switch.refresh(getattr(desk, "_repo", None), now.date())
                     try:
                         _n_reconciled = await desk.reconcile_duplicate_positions()
                         if _n_reconciled:
@@ -13188,6 +14211,10 @@ async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None
                             if chain is None:
                                 continue
                             _fetched_chains[f"NSE:{root}"] = chain
+                            # No entries while paused, or after the equity close (the F&O
+                            # quarter hour is for managing what is open).
+                            if _entries_paused or not _sessions.is_regular_session(now):
+                                continue
                             # 40 calendar days resolves to ~28 trading-day candles after
                             # weekends/holidays — one short of wilder_adx's 29-bar minimum
                             # (period*2+1, period=14), so ADX was always None and every
@@ -13293,41 +14320,58 @@ async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None
                             )
 
                     try:
-                        _opt_log.info("hosted_options_step_calling")
-                        await _hosted_options_step(shared, desk, broker, today, now, _seg_ctx)
+                        if not _entries_paused and _sessions.is_regular_session(now):
+                            _opt_log.info("hosted_options_step_calling")
+                            await _hosted_options_step(shared, desk, broker, today, now, _seg_ctx)
                     except Exception as exc:  # noqa: BLE001 — must not kill the desk loop
                         _opt_log.warning("hosted_options_step_failed err=%s", exc)
 
+                    async def _sweep(name: str, call: Any) -> None:
+                        try:
+                            await call()
+                        except Exception as exc:  # noqa: BLE001 -- the other sweeps still run
+                            _opt_log.warning("seller_desk_sweep_failed sweep=%s err=%s", name, exc)
+
+                    await _sweep("expiry", lambda: desk.sweep_expiry_guardian(today, now))
+                    current_prices: dict[str, float] = {}
                     try:
-                        await desk.sweep_expiry_guardian(today, now)
                         leg_symbols = [
                             leg.tradingsymbol
                             for pos in desk.positions.values()
                             for leg in pos.protection_legs + pos.income_legs
                         ]
-                        current_prices = await broker.get_ltp(leg_symbols) if leg_symbols else {}
-                        await desk.sweep_position_manager(
+                        if leg_symbols:
+                            current_prices = await broker.get_ltp(leg_symbols)
+                    except Exception as exc:  # noqa: BLE001
+                        _opt_log.warning("seller_desk_sweep_prices_failed err=%s", exc)
+                    await _sweep(
+                        "positions",
+                        lambda: desk.sweep_position_manager(
                             today=today,
                             blackout_active=False,
                             current_prices=current_prices,
                             current_ivs={},
                             chains=_fetched_chains,
-                        )
-                        await desk.sweep_margin_monitor(
-                            {}
-                        )  # see docstring — no per-position margin source yet
-                        await desk.sweep_portfolio_risk(
+                        ),
+                    )
+                    # see docstring — no per-position margin source yet
+                    await _sweep("margin", lambda: desk.sweep_margin_monitor({}))
+                    await _sweep(
+                        "portfolio",
+                        lambda: desk.sweep_portfolio_risk(
                             today=today,
                             current_prices=current_prices,
                             chains=_fetched_chains,
                             now=now,
-                        )
-                        # config/capital.json per-strategy daily-loss kill (earlier):
-                        # closes ONE breached strategy's positions only -- separate from
-                        # the segment-wide backstop above, which only halts new entries.
-                        await desk.sweep_strategy_daily_loss(today, current_prices)
-                    except Exception as exc:  # noqa: BLE001
-                        _opt_log.warning("seller_desk_sweep_failed err=%s", exc)
+                        ),
+                    )
+                    # config/capital.json per-strategy daily-loss kill:
+                    # closes ONE breached strategy's positions only -- separate from
+                    # the segment-wide backstop above, which only halts new entries.
+                    await _sweep(
+                        "strategy_daily_loss",
+                        lambda: desk.sweep_strategy_daily_loss(today, current_prices),
+                    )
         except Exception as exc:  # noqa: BLE001
             _opt_log.warning("seller_desk_loop_error err=%s", exc)
         await asyncio.sleep(300.0)
@@ -13337,7 +14381,8 @@ async def _options_intraday_short_premium_loop(shared: dict[str, Any], stop: asy
     """options_intraday_short_premium (src/options/short_premium.py): fast loop, default every 10s, for the daily
     10:30 entry, the per-leg stop-loss and the 15:01 exit. The 5-minute _seller_desk_loop cannot
     hit those times (median stop in the real StockMock run came 29 minutes after entry). Parameters
-    are re-read every tick from config/options_settings.json (options_intraday_short_premium block)."""
+    are re-read every tick from config/options_settings.json (options_intraday_short_premium block).
+    """
     from datetime import datetime as _dt
     from zoneinfo import ZoneInfo as _ZI
 
@@ -13346,13 +14391,67 @@ async def _options_intraday_short_premium_loop(shared: dict[str, Any], stop: asy
 
     _IST = _ZI("Asia/Kolkata")
     while not stop.is_set():
+        tick("_options_intraday_short_premium_loop")
         poll = 10.0
         try:
             poll = float(_ss.short_premium().get("poll_seconds", 10) or 10)
             await _short_premium.tick(shared, _dt.now(_IST))
         except Exception as exc:  # noqa: BLE001 -- one bad tick must never end the loop
             _opt_log.warning("options_intraday_short_premium_tick_failed err=%s", exc)
+        wait = max(1.0, poll)
+        try:
+            # wake exactly on the next entry/exit time (+50 ms so now >= boundary), not up to poll late
+            boundary = _short_premium.seconds_to_next_boundary(_dt.now(_IST))
+            if boundary is not None and boundary + 0.05 < wait:
+                wait = boundary + 0.05
+        except Exception as exc:  # noqa: BLE001 -- timing aid only; fall back to the plain poll
+            _opt_log.warning("options_intraday_short_premium_boundary_failed err=%s", exc)
+        await asyncio.sleep(wait)
+
+
+async def _options_trend_call_buyer_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """options_trend_call_buyer (src/options/trend_call_buyer.py): PAPER option buying, every ~10 s. Its own loop
+    so a slow 5-minute candle fetch can never delay the short-premium engine's per-leg stops."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.options import trend_call_buyer as _buyer
+
+    _IST = _ZI("Asia/Kolkata")
+    while not stop.is_set():
+        tick("_options_trend_call_buyer_loop")
+        poll = 10.0
+        try:
+            cfg = _buyer.load_cfg()
+            poll = cfg.poll_seconds if cfg is not None else 10.0
+            await _buyer.tick(shared, _dt.now(_IST))
+        except Exception as exc:  # noqa: BLE001 -- one bad tick must never end the loop
+            _opt_log.warning("options_trend_call_buyer_tick_failed err=%s", exc)
         await asyncio.sleep(max(1.0, poll))
+
+
+async def _options_exchange_stop_rescue_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """1 s rescue for exchange-resting stops (src/options/exchange_stop.py): a live short leg seen near
+    its trigger is checked every second; triggered but unfilled after exchange_stop_rescue_seconds ->
+    its own order is re-priced. No leg near its trigger -> no broker call. Off-session it only sleeps.
+    """
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.market import sessions as _sess
+    from src.options import exchange_stop as _xstop
+
+    _IST = _ZI("Asia/Kolkata")
+    while not stop.is_set():
+        try:
+            seller = shared.get("seller_options")
+            desk = seller.get("desk") if seller else None
+            now = _dt.now(_IST)
+            if desk is not None and _sess.is_regular_session(now, "nse_fo"):
+                await _xstop.rescue_once(desk, now)
+        except Exception as exc:  # noqa: BLE001 -- one bad pass must never end the loop
+            _opt_log.warning("options_exchange_stop_rescue_failed err=%s", exc)
+        await asyncio.sleep(1.0)
 
 
 async def _nfo_ingester_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
@@ -13433,6 +14532,7 @@ async def _crm_loop(
     _g9_malformed = 0
 
     while not stop.is_set():
+        tick("_crm_loop")
         try:
             slot = await asyncio.wait_for(signal_ring.wait_and_pop(), timeout=1.0)
         except TimeoutError:
@@ -14034,10 +15134,12 @@ async def _run(paper_mode: bool) -> None:
     # Flattrade: the router provider gets its token by name (the router has no
     # set_access_token); a live Flattrade broker directly. Empty => the loop is a no-op.
     _flattrade_targets: list[Any] = []
+    _flattrade_stop_watchers: list[Any] = []  # live brokers whose stops need watching
     if _router is not None and _router.provider("flattrade") is not None:
         _flattrade_targets.append(functools.partial(_router.set_provider_token, "flattrade"))
     if live_brokers.get("flattrade") is not None:
         _flattrade_targets.append(live_brokers["flattrade"].set_access_token)
+        _flattrade_stop_watchers.append(live_brokers["flattrade"])
     _log.info(
         "segment_paper_mode_resolved",
         extra={
@@ -14376,6 +15478,7 @@ async def _run(paper_mode: bool) -> None:
             _angel_brokers.append(_fb)
         elif _fname == "flattrade":
             _flattrade_targets.append(_fb.set_access_token)
+            _flattrade_stop_watchers.append(_fb)
         else:
             _log.info("live_broker_no_token_refresh broker=%s (forced by open positions)", _fname)
     stacks: dict[str, dict[str, Any]] = {}
@@ -14562,6 +15665,16 @@ async def _run(paper_mode: bool) -> None:
     from src.infrastructure import operator_alerts as _operator_alerts
 
     _operator_alerts.configure(supervisor._alert_manager)
+    from src.risk.crm import set_system_halt as _set_system_halt
+    from src.supervisor.supervisor import SystemLevel as _SystemLevel
+
+    _set_system_halt(
+        lambda: (
+            "Supervisor EMERGENCY (capital floor breached): no new entries"
+            if supervisor.level == _SystemLevel.EMERGENCY
+            else ""
+        )
+    )
 
     # Show at startup which broker each live registry strategy trades through, and which live
     # strategies will have every signal rejected (R1, or an ok route whose broker got no live
@@ -14583,6 +15696,7 @@ async def _run(paper_mode: bool) -> None:
             _operator_alerts.raise_alert(
                 _route_msg,
                 source="strategy_routes_rejected",
+                display={"mode": "SYSTEM"},
                 tier="CRITICAL",
                 dedupe_seconds=4 * 3600,
             )
@@ -14596,6 +15710,7 @@ async def _run(paper_mode: bool) -> None:
     # Shared mutable state — loops write, _crm_loop reads
     _state: dict[str, Any] = {
         "db_pool": db_pool,
+        "wake": WakeRegistry(),
         # repositories (None if DB unavailable)
         "news_repo": news_repo,
         "market_data_repo": market_data_repo,
@@ -14727,6 +15842,7 @@ async def _run(paper_mode: bool) -> None:
         "kite_brokers": _kite_brokers,
         "angel_brokers": _angel_brokers,
         "flattrade_token_targets": _flattrade_targets,
+        "flattrade_stop_watchers": _flattrade_stop_watchers,
         # execution.json order_types, read here so callers of
         # place_entry_protection_and_poll (intraday + swing) can pass it through
         # instead of falling back to their own hardcoded defaults (
@@ -14750,6 +15866,7 @@ async def _run(paper_mode: bool) -> None:
         market_holiday_loop,
         position_update_loop,
     )
+    from src.reporting.sma445_band_daily import sma445_band_daily_loop
 
     _notifier = init_notifier(NotificationRepository(db_pool) if db_pool is not None else None)
     if _notifier is not None:
@@ -14991,7 +16108,8 @@ async def _run(paper_mode: bool) -> None:
             signal.signal(signal.SIGTERM, _win_stop)
 
     # Load NSE holidays for gap risk manager (single source of truth: src.market.calendar)
-    _nse_holidays: set[Any] = set(load_holidays())
+    # The shared cached set, not a copy: holiday_sync adds to it in place.
+    _nse_holidays: set[Any] = load_holidays()
 
     _news_log = _LOGS / "news_status.json"
     if _news_log.exists():
@@ -15057,6 +16175,8 @@ async def _run(paper_mode: bool) -> None:
                     )
                 except Exception as _ws_exc:
                     _log.debug("ws_health_write_failed err=%s", _ws_exc)
+                # Loop start/tick/exit/crash mirror for the watcher. Never raises.
+                await _loop_watch_flush(_pool)
             await asyncio.sleep(10.0)
 
     async def _notifier_supervisor_loop() -> None:
@@ -15100,6 +16220,7 @@ async def _run(paper_mode: bool) -> None:
                                 f"{[e['trade_id'] for e in _errs][:5]} -- trade_executions is missing "
                                 "events; see rows with event=LEDGER_ERROR",
                                 source="ledger:write_failed",
+                                display={"mode": "SYSTEM"},
                                 dedupe_seconds=3600,
                             )
                     _first = False
@@ -15110,6 +16231,7 @@ async def _run(paper_mode: bool) -> None:
                             f"{[b['trade_id'] for b in _bad][:5]} -- shares entered != shares "
                             "exited in trade_executions",
                             source="ledger:quantity_mismatch",
+                            display={"mode": "SYSTEM"},
                             dedupe_seconds=3600,
                         )
                 except Exception as _le:
@@ -15128,6 +16250,7 @@ async def _run(paper_mode: bool) -> None:
         import time as _time
 
         while not stop.is_set():
+            tick("_reconciliation_loop")
             _pool = _state.get("db_pool")
             if _pool is not None:
                 try:
@@ -15199,9 +16322,11 @@ async def _run(paper_mode: bool) -> None:
                                             {
                                                 "other_brokers": [
                                                     {
-                                                        "broker": stack_broker(r["key"])
-                                                        if r["key"]
-                                                        else "legacy",
+                                                        "broker": (
+                                                            stack_broker(r["key"])
+                                                            if r["key"]
+                                                            else "legacy"
+                                                        ),
                                                         "gaps": [
                                                             {
                                                                 "kind": g.kind,
@@ -15278,27 +16403,6 @@ async def _run(paper_mode: bool) -> None:
                     # catches any position that entered without a track() call
                     # reaching OrderMonitor (e.g. an exception between fill and
                     # track(), or a future call site that forgets to wire it).
-                    for _rc_mode, _rc_stack in stacks.items():
-                        _rc_scope = _reseed_scope(_rc_mode, stacks, _live_broker_name)
-                        with contextlib.suppress(Exception):
-                            await _reseed_order_monitor(
-                                _rc_stack["order_monitor"],
-                                _pool,
-                                stack_is_paper(_rc_mode),
-                                **_rc_scope,
-                            )
-                        # After the reseed, so anything we own is tracked by now.
-                        if not stack_is_paper(_rc_mode):
-                            with contextlib.suppress(Exception):
-                                await _flatten_untracked_mis_stack(_rc_stack, _pool)
-                        with contextlib.suppress(Exception):
-                            await _reseed_pending_entries(
-                                _rc_stack["lifecycle"],
-                                _pool,
-                                stack_is_paper(_rc_mode),
-                                _state.get("order_types", {}),
-                                **_rc_scope,
-                            )
                     with contextlib.suppress(Exception):
                         await _report_orphaned_live_rows(_pool, stacks)
                     with contextlib.suppress(Exception):
@@ -15332,7 +16436,9 @@ async def _run(paper_mode: bool) -> None:
                 except TimeoutError:
                     _log.debug("reconciliation_timeout — broker slow, skipping cycle")
                 except Exception as _rec_exc:
-                    _log.debug("reconciliation_write_failed err=%s", _rec_exc)
+                    _log.warning("reconciliation_write_failed err=%r", _rec_exc)
+                # Outside the reconcile: it failing (primary broker down) must not stop these.
+                await _stack_safety_nets(stacks, _pool, _state, _live_broker_name)
             await asyncio.sleep(30.0)
 
     async def _options_broker_sync_loop() -> None:
@@ -15453,89 +16559,119 @@ async def _run(paper_mode: bool) -> None:
         _log.warning("boot_reconciliation_failed err=%s — periodic loop will retry", _boot_rec_exc)
 
     await asyncio.gather(
-        _reconciliation_loop(),
-        _options_broker_sync_loop(),
-        _ledger_health_loop(),
+        watched("_reconciliation_loop", _reconciliation_loop()),
+        watched("_fix_request_loop", _fix_request_loop(_state, stop)),
+        watched("_options_broker_sync_loop", _options_broker_sync_loop()),
+        watched("_ledger_health_loop", _ledger_health_loop()),
         *(
             [
-                _closed_fill_sweep_loop(
-                    db_pool, _fill_sweep_targets(_state, stacks, broker_live), stop
+                watched(
+                    "_closed_fill_sweep_loop",
+                    _closed_fill_sweep_loop(
+                        db_pool, _fill_sweep_targets(_state, stacks, broker_live), stop
+                    ),
                 )
             ]
             if broker_live is not None and db_pool is not None
             else []
         ),
-        _startup_ohlcv_backfill(broker, _state),
-        pool.start(compiled),
-        supervisor.start(),
-        ingester.start(symbols),
-        _crm_loop(
-            signal_ring,
-            crm,
-            crm_ctx,
-            compiled,
-            registry,
-            autonomy_mode,
-            lifecycle,
-            paper_mode,
-            paper_ledger,
-            _state,
-            stop,
+        watched("_startup_ohlcv_backfill", _startup_ohlcv_backfill(broker, _state)),
+        watched("worker_pool", pool.start(compiled)),
+        watched("supervisor", supervisor.start()),
+        watched("ingester", ingester.start(symbols)),
+        watched(
+            "_crm_loop",
+            _crm_loop(
+                signal_ring,
+                crm,
+                crm_ctx,
+                compiled,
+                registry,
+                autonomy_mode,
+                lifecycle,
+                paper_mode,
+                paper_ledger,
+                _state,
+                stop,
+            ),
         ),
-        *_monitor_tasks,
-        _equity_loop(broker, _state, supervisor._alert_manager, stop),
-        *_per_broker_tasks,
-        _regime_loop(
-            broker,
-            _state,
-            float(intelligence_cfg.get("regime", {}).get("detection_interval_minutes", 5)) * 60.0,
-            stop,
+        *(watched(f"_monitor_loop[{_i}]", _c) for _i, _c in enumerate(_monitor_tasks)),
+        watched("_equity_loop", _equity_loop(broker, _state, supervisor._alert_manager, stop)),
+        *(watched(f"_per_broker_equity_loop[{_i}]", _c) for _i, _c in enumerate(_per_broker_tasks)),
+        watched(
+            "_regime_loop",
+            _regime_loop(
+                broker,
+                _state,
+                float(intelligence_cfg.get("regime", {}).get("detection_interval_minutes", 5))
+                * 60.0,
+                stop,
+            ),
         ),
-        _health_loop(compiled, _state, stop, intelligence_cfg.get("strategy_health", {})),
-        _earnings_loop(earnings_calendar, symbols, _state, stop),
-        _reload_loop(strategy_reg, _state, stop),
-        *_gap_risk_tasks,
-        _correlation_loop(_state, stop),
-        _monitoring_loop_25(_state, risk_cfg, stop),
-        _sanity_watchdog_loop(broker, _state, stop),
-        _weekly_pnl_loop(
-            _state, int(risk_cfg.get("cost_tracking", {}).get("halt_after_negative_weeks", 4)), stop
+        watched(
+            "_health_loop",
+            _health_loop(compiled, _state, stop, intelligence_cfg.get("strategy_health", {})),
         ),
-        _news_loop(_state, news_cfg, stop),
-        _heartbeat_loop(),
-        _notifier_supervisor_loop(),
-        position_update_loop(_state, stop),
-        eod_summary_loop(_state, stop),
-        market_holiday_loop(stop),
-        _rs_ranking_loop(_state, intelligence_cfg.get("rs_ranking", {}), stop),
-        _sector_rotation_loop(_state, stop),
-        _attribution_loop(_state, stop),
-        _slippage_loop(lifecycle, _state, stop),
-        _expectancy_loop(_state, stop),
-        _calibration_loop(_state, stop),
-        _ohlcv_intraday_loop(broker, _state, stop),
-        _eod_ohlcv_download_loop(broker, _state, stop),
-        _intraday_signal_scan_loop(_state, stop),
-        _nightly_scanner_loop(_state, stop),
-        _swing_signal_scan_loop(_state, stop),
-        _fundamentals_fetch_loop(_state, stop),
-        _llm_swing_scan_loop(_state, stop),
-        _llm_intraday_agent_loop(_state, stop),
-        _llm_health_loop(stop),
-        _nfo_ingester_loop(_state, stop),
-        _kite_token_refresh_loop(_state, stop),
-        _angel_token_refresh_loop(_state, stop),
-        _flattrade_token_refresh_loop(_state, stop),
-        _options_seller_vol_loop(_state, stop),
-        _seller_desk_loop(_state, stop),
-        _options_intraday_short_premium_loop(_state, stop),
-        _options_pnl_snapshot_loop(_state, stop),
-        _learning_loop(_state, stop),
-        _backtest_loop(strategy_reg, _state, stop),
-        _discovery_loop(strategy_reg, _state, stop),
-        _evolution_loop(strategy_reg, _state, stop),
-        _options_structure_exit_loop(_state, stop),
-        _options_conviction_calibration_loop(_state, stop),
+        watched("_earnings_loop", _earnings_loop(earnings_calendar, symbols, _state, stop)),
+        watched("_reload_loop", _reload_loop(strategy_reg, _state, stop)),
+        *(watched(f"_gap_risk_loop[{_i}]", _c) for _i, _c in enumerate(_gap_risk_tasks)),
+        watched("_correlation_loop", _correlation_loop(_state, stop)),
+        watched("_monitoring_loop_25", _monitoring_loop_25(_state, risk_cfg, stop)),
+        watched("_sanity_watchdog_loop", _sanity_watchdog_loop(broker, _state, stop)),
+        watched("_weekly_pnl_loop", _weekly_pnl_loop(_state, stop)),
+        watched("_news_loop", _news_loop(_state, news_cfg, stop)),
+        watched("_heartbeat_loop", _heartbeat_loop()),
+        watched("_notifier_supervisor_loop", _notifier_supervisor_loop()),
+        watched("position_update_loop", position_update_loop(_state, stop)),
+        watched("eod_summary_loop", eod_summary_loop(_state, stop)),
+        watched("market_holiday_loop", market_holiday_loop(stop)),
+        watched(
+            "_rs_ranking_loop",
+            _rs_ranking_loop(_state, intelligence_cfg.get("rs_ranking", {}), stop),
+        ),
+        watched("_sector_rotation_loop", _sector_rotation_loop(_state, stop)),
+        watched("_attribution_loop", _attribution_loop(_state, stop)),
+        watched("_slippage_loop", _slippage_loop(lifecycle, _state, stop)),
+        watched("_expectancy_loop", _expectancy_loop(_state, stop)),
+        watched("_calibration_loop", _calibration_loop(_state, stop)),
+        watched("_ohlcv_intraday_loop", _ohlcv_intraday_loop(broker, _state, stop)),
+        watched("_eod_ohlcv_download_loop", _eod_ohlcv_download_loop(broker, _state, stop)),
+        watched("_intraday_signal_scan_loop", _intraday_signal_scan_loop(_state, stop)),
+        watched("_nightly_scanner_loop", _nightly_scanner_loop(_state, stop)),
+        watched("_swing_signal_scan_loop", _swing_signal_scan_loop(_state, stop)),
+        watched("_fundamentals_fetch_loop", _fundamentals_fetch_loop(_state, stop)),
+        watched("_llm_swing_scan_loop", _llm_swing_scan_loop(_state, stop)),
+        watched("_llm_intraday_agent_loop", _llm_intraday_agent_loop(_state, stop)),
+        watched("_llm_trader_vol_fade_loop", _llm_trader_vol_fade_loop(_state, stop)),
+        watched("_llm_health_loop", _llm_health_loop(stop)),
+        watched("_nfo_ingester_loop", _nfo_ingester_loop(_state, stop)),
+        watched("_kite_token_refresh_loop", _kite_token_refresh_loop(_state, stop)),
+        watched("_angel_token_refresh_loop", _angel_token_refresh_loop(_state, stop)),
+        watched("_flattrade_token_refresh_loop", _flattrade_token_refresh_loop(_state, stop)),
+        watched("_flattrade_stop_watchdog_loop", _flattrade_stop_watchdog_loop(_state, stop)),
+        watched("_options_seller_vol_loop", _options_seller_vol_loop(_state, stop)),
+        watched("_seller_desk_loop", _seller_desk_loop(_state, stop)),
+        watched(
+            "_options_intraday_short_premium_loop",
+            _options_intraday_short_premium_loop(_state, stop),
+        ),
+        watched("_options_trend_call_buyer_loop", _options_trend_call_buyer_loop(_state, stop)),
+        watched("_options_pnl_snapshot_loop", _options_pnl_snapshot_loop(_state, stop)),
+        watched("_learning_loop", _learning_loop(_state, stop)),
+        watched("_backtest_loop", _backtest_loop(strategy_reg, _state, stop)),
+        watched("_discovery_loop", _discovery_loop(strategy_reg, _state, stop)),
+        watched("_evolution_loop", _evolution_loop(strategy_reg, _state, stop)),
+        watched("_options_structure_exit_loop", _options_structure_exit_loop(_state, stop)),
+        watched(
+            "_options_conviction_calibration_loop",
+            _options_conviction_calibration_loop(_state, stop),
+        ),
+        watched("sma445_band_daily_loop", sma445_band_daily_loop(_state, stop)),
+        watched("_price_feed_watchdog_loop", _price_feed_watchdog_loop(_state, stop)),
+        watched(
+            "_options_exchange_stop_rescue_loop",
+            _options_exchange_stop_rescue_loop(_state, stop),
+        ),
         return_exceptions=True,
     )
 

@@ -162,19 +162,6 @@ export interface OrderMonitorConfig {
   trailingStopValue: number;
 }
 
-export interface SelfHealingAction {
-  id: string;
-  type: 'ORDER_RETRY' | 'SL_REPLACEMENT' | 'MARKET_EXIT' | 'POSITION_RECONCILE' | 'CONNECTION_RESET';
-  trigger: string;
-  positionId?: string;
-  status: 'PENDING' | 'EXECUTING' | 'SUCCESS' | 'FAILED';
-  attempts: number;
-  maxAttempts: number;
-  createdAt: Date;
-  executedAt?: Date;
-  result?: string;
-}
-
 export interface TradingInsight {
   id: string;
   type: 'PATTERN' | 'ANOMALY' | 'OPPORTUNITY' | 'RISK' | 'IMPROVEMENT';

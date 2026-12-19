@@ -122,3 +122,32 @@ def test_long_weekend_min_floors_to_medium():
         [pos], 200_000.0, check_time=_FRIDAY_14H, holidays=holidays, gap_config=cfg
     )
     assert results[0].action == GapAction.REDUCE
+
+
+def _big_book() -> list[OpenPosition]:
+    # 2 x 100 shares @ 100 = 20,000 CNC on 100,000 capital -> 20% exposure.
+    return [
+        _pos("SAFE", 100, 100.0, 100.0, 90.0),  # stop 10% away > 4% gap -> gap risk 0
+        _pos("RISKY", 100, 100.0, 100.0, 98.5),  # stop 1.5% away -> gap risk 2.5%
+    ]
+
+
+def test_exposure_trim_skips_positions_with_no_gap_risk():
+    res = {r.symbol: r for r in evaluate_gap_risk(_big_book(), 100_000.0, check_time=_FRIDAY_14H)}
+    assert res["SAFE"].action == GapAction.HOLD
+    assert res["RISKY"].action == GapAction.REDUCE
+    assert "exposure" in res["RISKY"].reason
+
+
+def test_exposure_trim_off_when_configured_zero():
+    res = {
+        r.symbol: r
+        for r in evaluate_gap_risk(
+            _big_book(),
+            100_000.0,
+            check_time=_FRIDAY_14H,
+            gap_config={"max_overnight_exposure_pct": 0},
+        )
+    }
+    assert res["SAFE"].action == GapAction.HOLD
+    assert res["RISKY"].action == GapAction.MONITOR  # 2.5% < 3% reduce band

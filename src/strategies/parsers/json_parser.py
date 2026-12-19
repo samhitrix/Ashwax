@@ -162,6 +162,7 @@ class JSONParser:
             fixed_points=s.get("fixed_points"),
             lookback_days=s.get("lookback_days"),
             range_fraction=s.get("range_fraction"),
+            period=s.get("period"),
         )
 
     def _parse_target(self, t: dict[str, Any]) -> Target:
@@ -188,6 +189,7 @@ class JSONParser:
                 chandelier_period=ts.get("chandelier_period"),
                 chandelier_multiplier=ts.get("chandelier_multiplier"),
                 fixed_pct=ts.get("fixed_pct"),
+                buffer_pct=float(ts.get("buffer_pct", 0.0)),
             )
         return ExitConditions(
             trailing_stop=trail,
@@ -201,4 +203,5 @@ class JSONParser:
             partial_fraction=float(e.get("partial_fraction", 0.5)),
             giveback_lock=e.get("giveback_lock"),
             time_decay=e.get("time_decay") or [],
+            band_exit_period=e.get("band_exit_period"),
         )

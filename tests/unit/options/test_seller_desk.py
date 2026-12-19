@@ -1417,6 +1417,20 @@ async def test_evaluate_and_size_still_accepts_a_debit_spread_with_a_real_edge()
     assert result is not None and result[2] >= 1
 
 
+async def test_a_spread_too_wide_for_two_lots_is_narrowed_until_two_lots_fit() -> None:
+    """Operator rule earlier (>= 2 lots) + earlier (auto-adjust): a credit spread whose 1-lot loss
+    fits the budget but 2 lots do not is narrowed so 2 lots fit the (reduced) budget -- never a size-up."""
+    from tests.unit.options.test_structure_builder import _bank_chain
+
+    result = await _size_credit("bull_put_spread", _bank_chain())
+    assert result is not None and result[2] == 2
+    protection, income, lots = result
+    max_loss, _, _, _ = estimate_economics(
+        "bull_put_spread", protection, income, _bank_chain().lot_size, lots
+    )
+    assert max_loss <= 1_000_000.0 * 1.0 / 100.0  # 2 lots inside the IVR-reduced 1% budget
+
+
 async def _size_credit(strategy: str, chain: OptionChain):  # type: ignore[no-untyped-def]
     return await evaluate_and_size(
         strategy_type=strategy,
@@ -1437,13 +1451,17 @@ async def _size_credit(strategy: str, chain: OptionChain):  # type: ignore[no-un
 
 @pytest.mark.parametrize("strategy", ["bull_put_spread", "bear_call_spread"])
 async def test_credit_spread_width_is_fitted_to_the_risk_budget_instead_of_rejected(
-    strategy: str, caplog: pytest.LogCaptureFixture
+    strategy: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Regression: BANKNIFTY credit spreads at the 0.25/0.10 wing pair risked
     # ~₹N-50k a lot against a ₹Nk (2%) limit -> lots=0 SIZE_TOO_SMALL every cycle for weeks,
     # so the desk never sold premium on BANKNIFTY at all. Width now yields to the budget.
+    # Width fitting is tested at a 1-lot floor; the 2-lot floor is its own test below.
+    import src.options.seller_desk as sd_mod
+
     from tests.unit.options.test_structure_builder import _bank_chain
 
+    monkeypatch.setattr(sd_mod, "MIN_LOTS", 1)
     with caplog.at_level("INFO", logger="options.seller_desk"):
         result = await _size_credit(strategy, _bank_chain())
     assert result is not None and result[2] == 1

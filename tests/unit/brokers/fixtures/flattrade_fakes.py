@@ -51,7 +51,13 @@ class Router:
     or an exception instance (raised). Lists of replies are served in order."""
 
     def __init__(self, replies: dict[str, Any] | None = None) -> None:
-        self.replies: dict[str, Any] = {"UserDetails": USER_DETAILS, **(replies or {})}
+        # An order reads back filled unless a test says otherwise (market orders are
+        # followed until they fill).
+        self.replies: dict[str, Any] = {
+            "UserDetails": USER_DETAILS,
+            "SingleOrdHist": [order_row(status="COMPLETE")],
+            **(replies or {}),
+        }
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def payloads(self, endpoint: str) -> list[dict[str, Any]]:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -65,6 +65,7 @@ class _Trip:
     end: datetime | None = None  # None = still open at the broker
     carried: bool = False  # opened on an earlier day: the book can't speak for its entry
     claimed: bool = False
+    exits: list[tuple[int, float]] = field(default_factory=list)  # closing fills, in time order
 
     @property
     def entry_px(self) -> float:
@@ -96,6 +97,7 @@ def _round_trips(orders: list[Any], start_net: int = 0) -> list[_Trip]:
             take = min(left, abs(net))  # reduces it; the rest (if any) opens the next trip
             trip.exit_qty += take
             trip.exit_value += take * px
+            trip.exits.append((take, px))
             net += take if o.direction == "BUY" else -take
             left -= take
             if net == 0:
@@ -118,6 +120,34 @@ class _Claim:
     qty: int
     entered_at: datetime | None
     carried: bool
+    partial_ok: bool = False  # option legs: may take its exit from a larger broker trip
+
+
+def _closing_part(trips: list[_Trip], claim: _Claim) -> tuple[_Trip, _Trip] | None:
+    """The broker traded more in one trip than the record holds (quantity the agent never recorded
+    in the same strike): the record's exit is the LAST ``claim.qty`` units that closed that trip,
+    and it keeps its own entry. Returns (the record's share, the broker trip it came from)."""
+    bigger = [
+        t
+        for t in trips
+        if t.side == claim.side
+        and t.qty > claim.qty
+        and not t.carried
+        and t.end is not None
+        and (claim.entered_at is None or t.end >= claim.entered_at)
+    ]
+    if len(bigger) != 1:
+        return None
+    left, value = claim.qty, 0.0
+    for qty, px in reversed(bigger[0].exits):
+        take = min(left, qty)
+        value += take * px
+        left -= take
+        if not left:
+            break
+    # carried=True: entry_px reads 0, so the sweep keeps the record's entry premium
+    share = _Trip(claim.side, claim.qty, 0.0, claim.qty, value, end=bigger[0].end, carried=True)
+    return share, bigger[0]
 
 
 def _assign(
@@ -141,6 +171,17 @@ def _assign(
             fits = [
                 t for t in trips if t.side == c.side and t.qty == c.qty and t.carried == c.carried
             ]
+            if not fits and c.partial_ok and not c.carried and len(group) == 1:
+                part = _closing_part(trips, c)
+                if part is not None:
+                    out[c.key], part[1].claimed = part[0], True
+                    _log_verify(
+                        f"partial:{c.key}",
+                        f"result=PARTIAL_MATCH symbol={c.symbol} db_qty={c.qty} "
+                        f"broker_trip_qty={part[1].qty} -- exit taken from the closing fills",
+                        level=logging.WARNING,
+                    )
+                    continue
             if not fits:
                 open_now = any(t.end is None and t.side == c.side for t in trips)
                 out[c.key] = "still_open_at_broker" if open_now else "no_matching_fills"
@@ -301,6 +342,7 @@ async def _sweep_options(
                 qty=int(leg.get("lots", 1)) * int(leg.get("lot_size", 1)),
                 entered_at=opened,
                 carried=_is_before_today(opened),
+                partial_ok=True,
             )
             per.append((leg, c))
             claims.append(c)
@@ -309,7 +351,9 @@ async def _sweep_options(
 
     corrected: list[str] = []
     for r, legs, per in parsed:
+        # Each leg is corrected on its own: one that can't be matched keeps its DB prices.
         fills: list[tuple[dict[str, Any], float, float, int]] = []
+        matched: set[int] = set()
         for leg, c in per:
             trip = assigned[c.key]
             entry_px = (
@@ -323,9 +367,13 @@ async def _sweep_options(
                     f"result=SKIPPED reason={trip if isinstance(trip, str) else 'no_entry_price'} "
                     f"position={r['position_id']} symbol={c.symbol} db_qty={c.qty}",
                 )
-                break
+                if leg.get("exit_premium") is None or not leg.get("premium"):
+                    break  # no DB prices to fall back on: the position P&L can't be rebuilt
+                fills.append((leg, float(leg["premium"]), float(leg["exit_premium"]), c.qty))
+                continue
+            matched.add(id(leg))
             fills.append((leg, entry_px, trip.exit_px, c.qty))
-        if len(fills) != len(per) or not fills:
+        if len(fills) != len(per) or not matched:
             continue
         realized = sum(
             (1.0 if leg["direction"] == "BUY" else -1.0) * (exit_px - entry_px) * qty
@@ -338,6 +386,8 @@ async def _sweep_options(
             for leg, entry_px, exit_px, _ in fills
         ) or (old is None or abs(old - realized) >= _RUPEE_EPSILON)
         for leg, entry_px, exit_px, qty in fills:
+            if id(leg) not in matched:
+                continue
             _log_verify(
                 f"{r['position_id']}:{leg['tradingsymbol']}",
                 f"result={'CORRECTED' if changed else 'MATCH'} position={r['position_id']} "
@@ -357,7 +407,8 @@ async def _sweep_options(
         for leg, entry_px, exit_px, _ in fills:
             leg["premium"] = round(entry_px, 4)
             leg["exit_premium"] = round(exit_px, 4)
-            leg.pop("exit_estimated", None)
+            if id(leg) in matched:
+                leg.pop("exit_estimated", None)
         charges = options_trade_charges(
             [(str(leg["direction"]), ep, xp, q) for leg, ep, xp, q in fills], broker_name
         )

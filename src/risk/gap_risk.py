@@ -153,10 +153,15 @@ def evaluate_gap_risk(
       enabled: bool        — if False, skip entirely
       low_max_pct: int     — gap % → REDUCE (default 3 = 3%)
       medium_max_pct: int  — gap % → CLOSE  (default 6 = 6%)
+      max_overnight_exposure_pct: float — CNC book % of capital above which positions
+                           that still carry gap risk are trimmed (default 10; 0 = off)
     """
     cfg = gap_config or {}
     if not cfg.get("enabled", True):
         return []
+    _max_exposure = (
+        float(cfg.get("max_overnight_exposure_pct", _MAX_OVERNIGHT_EXPOSURE * 100)) / 100.0
+    )
     _reduce_pct = float(cfg.get("low_max_pct", _REDUCE_GAP_RISK_PCT * 100)) / 100.0
     _close_pct = float(cfg.get("medium_max_pct", _HARD_GAP_RISK_PCT * 100)) / 100.0
     # risk.json gap_risk.* — config-driven actions:
@@ -232,14 +237,22 @@ def evaluate_gap_risk(
                 f"Gap risk {gap_risk:.1%} — trim {_medium_reduce:.0%} to {suggested_qty} shares"
             )
 
-        elif portfolio_exposure_pct > _MAX_OVERNIGHT_EXPOSURE and pos_value > 0:
+        # A position whose stop sits beyond the worst historical gap (gap_risk 0) loses
+        # nothing extra over a weekend — trimming it only cuts upside and pays costs
+        # (earlier: every swing position was trimmed by exposure alone).
+        elif (
+            _max_exposure > 0
+            and portfolio_exposure_pct > _max_exposure
+            and pos_value > 0
+            and gap_risk > 0
+        ):
             action = GapAction.REDUCE
-            target_cnc = total_capital * _MAX_OVERNIGHT_EXPOSURE
+            target_cnc = total_capital * _max_exposure
             trim_ratio = target_cnc / total_cnc_exposure if total_cnc_exposure else 1.0
             suggested_qty = max(1, int(pos.quantity * trim_ratio))
             reason = (
                 f"Portfolio overnight exposure {portfolio_exposure_pct:.1%}"
-                f" > {_MAX_OVERNIGHT_EXPOSURE:.0%} — trim"
+                f" > {_max_exposure:.0%} — trim"
             )
 
         elif gap_risk >= _SOFT_GAP_RISK_PCT:

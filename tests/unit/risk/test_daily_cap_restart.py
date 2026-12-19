@@ -383,8 +383,11 @@ class _FlattenEngine:
         reason: str,
         price_mode: str,
         order_monitors: list[object] | None = None,
+        exclude_strategies: tuple[str, ...] = (),
     ) -> int:
-        self.calls.append({"reason": reason, "price_mode": price_mode})
+        self.calls.append(
+            {"reason": reason, "price_mode": price_mode, "exclude": exclude_strategies}
+        )
         return 3
 
 
@@ -534,7 +537,7 @@ class _BrokenPaperEngine:
 def test_open_risk_recompute_failure_is_reported() -> None:
     from src.orchestrator import _update_open_risk_and_sector_exposure
 
-    ctx = SimpleNamespace(open_risk_rupees=0.0, sector_open_exposure_rupees={})
+    ctx = SimpleNamespace(open_risk_rupees=0.0)
     bad = SimpleNamespace(symbol="X", quantity=None, fill_price=None, sl_price=None)
     assert _update_open_risk_and_sector_exposure(ctx, [bad]) != ""
     assert _update_open_risk_and_sector_exposure(ctx, []) == ""

@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from src.brokers.adapters.flattrade.orders import is_stop_market
 from src.brokers.base import (
     BidAsk,
     BrokerError,
@@ -289,7 +290,9 @@ def normalize_order(raw: dict[str, Any]) -> Order:
         filled_quantity=filled,
         pending_quantity=pending,
         status=status,
-        order_type=_PRCTYP_TO_CANONICAL.get(prctyp, prctyp),
+        order_type="SL-M"
+        if is_stop_market(raw.get("remarks"))
+        else _PRCTYP_TO_CANONICAL.get(prctyp, prctyp),
         product=canonical_product(raw.get("prd")),
         average_price=to_float(raw.get("avgprc")),
         tag=str(raw.get("remarks") or ""),
@@ -377,8 +380,14 @@ def margin_from_limits(raw: dict[str, Any]) -> Margin:
         live_balance; collateral excluded because it cannot buy delivery stock;
         `payin` - today's funds added, not yet cleared - is deliberately EXCLUDED
         so sizing never counts money that may not be usable)
-    equity         = available_cash + collateral          (like Kite's `net`)
-    used_margin    = marginused ; collateral = collateral
+    collateral     = collateral + brkcollamt  (the two together are the "Collateral"
+        on Flattrade's own funds screen)
+    equity = account value (fno_available + used_margin)
+    fno_available = available_cash + usable collateral, where usable
+        collateral is capped at cash - payout. Seen live earlier with GetOrderMargin
+        (nothing sent): orders were accepted only up to about twice the cash however
+        much collateral there was. Inferred from the broker's replies, not documented.
+    used_margin    = marginused
 
     Fields are strings (findings A3); missing optional fields count as 0. A reply
     without `cash` raises ValueError. How payin/payout enter Flattrade's own
@@ -388,13 +397,17 @@ def margin_from_limits(raw: dict[str, Any]) -> Margin:
         raise ValueError("Flattrade Limits reply has no cash field")
     cash = to_float(raw.get("cash"))
     used = to_float(raw.get("marginused"))
-    collateral = to_float(raw.get("collateral"))
-    available = cash - to_float(raw.get("payout")) - used
+    collateral = to_float(raw.get("collateral")) + to_float(raw.get("brkcollamt"))
+    own_cash = cash - to_float(raw.get("payout"))
+    available = own_cash - used
+    usable = available + min(collateral, max(own_cash, 0.0))
     return Margin(
-        equity=available + collateral,
+        # Account value, steady while positions are open; `usable` is what is left to trade.
+        equity=usable + used,
         available_cash=available,
         used_margin=used,
         collateral=collateral,
+        fno_available=usable,
     )
 
 

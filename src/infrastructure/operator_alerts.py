@@ -41,6 +41,7 @@ def raise_alert(
     dedupe_seconds: float = 600.0,
     push: bool = True,
     push_title: str = "ALERT",
+    display: dict[str, Any] | None = None,
 ) -> bool:
     """Raise `message` on the Alerts tab (+ Telegram when `push`). Returns True if raised,
     False if suppressed as a duplicate of `source` inside `dedupe_seconds`."""
@@ -53,7 +54,7 @@ def raise_alert(
         if _MANAGER is not None:
             from src.infrastructure.alert_system import AlertTier
 
-            _MANAGER.raise_alert(AlertTier(tier), message, source=source)
+            _MANAGER.raise_alert(AlertTier(tier), message, source=source, display=display)
         if push:
             from src.notifications import EventKind, notify
 
@@ -70,7 +71,13 @@ def raise_alert(
         return False
 
 
-def mirror_notification(text_html: str, *, source: str, tier: str = "ALERT") -> bool:
+def mirror_notification(
+    text_html: str,
+    *,
+    source: str,
+    tier: str = "ALERT",
+    display: dict[str, Any] | None = None,
+) -> bool:
     """Put a message that was just sent to Telegram on the dashboard Alerts tab as plain text.
     Keeps only the newest MIRROR_CAP mirrored alerts active (older ones are auto-resolved).
     Never raises."""
@@ -80,7 +87,7 @@ def mirror_notification(text_html: str, *, source: str, tier: str = "ALERT") -> 
         from src.infrastructure.alert_system import AlertTier
 
         plain = html.unescape(re.sub(r"<[^>]+>", "", text_html)).strip()
-        alert = _MANAGER.raise_alert(AlertTier(tier), plain, source=source)
+        alert = _MANAGER.raise_alert(AlertTier(tier), plain, source=source, display=display)
         _MIRRORED.append(alert.id)
         while len(_MIRRORED) > MIRROR_CAP:
             _MANAGER.resolve(_MIRRORED.popleft())

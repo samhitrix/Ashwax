@@ -230,10 +230,10 @@ async def test_unsupported_exchange_loads_nothing(caplog: pytest.LogCaptureFixtu
     fetch = _Fetch()
     s = _symbols(fetch)
     with caplog.at_level(logging.WARNING):
-        assert await s.load("BFO") == 0
+        assert await s.load("MCX") == 0
     assert fetch.urls == []
     with pytest.raises(KeyError):
-        await s.resolve("BFO:ANY")
+        await s.resolve("MCX:ANY")
 
 
 async def test_instruments_returns_parsed_rows_per_exchange() -> None:
@@ -242,10 +242,10 @@ async def test_instruments_returns_parsed_rows_per_exchange() -> None:
     assert len(nse) == 7  # duplicate RELIANCE row collapsed
     nfo = await s.instruments("NFO")
     assert {i.symbol for i in nfo} == {
-        "NIFTY29DEC26P21050",
-        "NIFTY27OCT26F",
-        "NIFTY29DEC26C21050",
-        "RELIANCE27OCT26C1400",
+        "NIFTY26DEC21050PE",
+        "NIFTY26OCTFUT",
+        "NIFTY26DEC21050CE",
+        "RELIANCE26OCT1400CE",
     }
 
 

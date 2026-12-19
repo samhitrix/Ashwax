@@ -1,4 +1,4 @@
-"""Flattrade token loop: validate only (never logs in), pick up a manual-login token, alert
+"""Flattrade token loop: run auto_refresh (stubbed here), push a new token, alert
 once per IST day, and do nothing when Flattrade is unused or has no credentials."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pytest
 import src.orchestrator as orch_mod
 from src.brokers import flattrade_auth
 from src.brokers.adapters.flattrade.client import FlattradeError
-from src.infrastructure import operator_alerts
+from src.infrastructure import login_alerts, operator_alerts
 from src.market.calendar import is_trading_day, load_holidays
 from src.market_data.provider_config import ProviderConfig
 from src.market_data.router import MarketDataRouter
@@ -54,8 +54,11 @@ def alerts(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     raised: list[str] = []
 
     def _raise(message: str, **kw: Any) -> bool:
-        raised.append(kw["source"])
+        if kw["tier"] == "CRITICAL":  # "login OK" is covered in test_login_alerts.py
+            raised.append(kw["source"])
         return True
+
+    login_alerts._reset_for_testing()
 
     monkeypatch.setattr(operator_alerts, "raise_alert", _raise)
     return raised
@@ -116,14 +119,10 @@ async def test_picks_up_new_token_via_router_set_provider_token(
     assert alerts == []
 
 
-async def test_invalid_token_alerts_once_per_day_and_never_logs_in(
+async def test_invalid_token_alerts_once_per_day(
     monkeypatch: pytest.MonkeyPatch, creds: None, alerts: list[str], clock: Any
 ) -> None:
-    def _no_headless(*_a: Any, **_k: Any) -> str:
-        raise AssertionError("headless login hook must never be called")
-
     monkeypatch.setattr(flattrade_auth, "auto_refresh", _expired)
-    monkeypatch.setattr(orch_mod, "_flattrade_headless_login", _no_headless)
     b = _FakeFlattrade()
     await _run_checks({"flattrade_token_targets": [b.set_access_token]}, monkeypatch, 3)
     assert alerts == ["flattrade_token_invalid"]  # 3 failed checks, one alert
@@ -141,11 +140,6 @@ async def test_api_error_is_not_reported_as_expired(
         {"flattrade_token_targets": [_FakeFlattrade().set_access_token]}, monkeypatch, 2
     )
     assert alerts == []
-
-
-def test_headless_login_hook_is_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        orch_mod._flattrade_headless_login()
 
 
 # ── alert window (review I3) ─────────────────────────────────────────────────
@@ -174,7 +168,8 @@ async def test_no_alert_outside_trading_days_or_window(
     await _run_checks(
         {"flattrade_token_targets": [_FakeFlattrade().set_access_token]}, monkeypatch, 2
     )
-    assert alerts == []
+    # Only the first result after a (re)start is sent outside the window (user, earlier).
+    assert alerts == ["flattrade_token_invalid"]
 
 
 async def test_no_alert_on_an_nse_holiday(
@@ -185,13 +180,14 @@ async def test_no_alert_on_an_nse_holiday(
     await _run_checks(
         {"flattrade_token_targets": [_FakeFlattrade().set_access_token]}, monkeypatch, 2
     )
-    assert alerts == []
+    assert alerts == ["flattrade_token_invalid"]  # the restart one only
 
 
 async def test_alert_at_open_of_window_after_a_quiet_night(
     monkeypatch: pytest.MonkeyPatch, creds: None, alerts: list[str], clock: Any
 ) -> None:
-    """Expired overnight: silent at 07:55, one alert once the 08:00 window opens."""
+    """Expired overnight: the restart result at 07:55, then the day's alert at 08:00 (the
+    restart message must not swallow it), then quiet."""
     times = iter(
         [
             datetime(2026, 10, 13, 7, 55, tzinfo=_IST),
@@ -204,7 +200,7 @@ async def test_alert_at_open_of_window_after_a_quiet_night(
     await _run_checks(
         {"flattrade_token_targets": [_FakeFlattrade().set_access_token]}, monkeypatch, 3
     )
-    assert alerts == ["flattrade_token_invalid"]
+    assert alerts == ["flattrade_token_invalid", "flattrade_token_invalid"]
 
 
 async def test_second_expiry_same_day_alerts_again_after_a_valid_check(

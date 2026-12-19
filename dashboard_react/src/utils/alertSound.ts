@@ -40,6 +40,27 @@ function beep(ctx: AudioContext, freq: number, startAt: number, duration: number
   osc.stop(startAt + duration + 0.05);
 }
 
+/** Soft two-note chime for an order event (placed/executed/modified/cancelled), paper or
+ * live. Sine wave and rising notes so it never sounds like the CRITICAL alarm. */
+export function playOrderSound(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  [[660, 0], [990, 0.12]].forEach(([freq, offset]) => {
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, now + offset);
+    gain.gain.exponentialRampToValueAtTime(0.2, now + offset + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.25);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now + offset);
+    osc.stop(now + offset + 0.3);
+  });
+}
+
 /** Plays the alarm (CRITICAL) or siren (EMERGENCY) tone for a newly-raised alert. */
 export function playAlertSound(tier: 'CRITICAL' | 'EMERGENCY'): void {
   const ctx = getAudioContext();

@@ -1,7 +1,11 @@
+import { useState } from 'react';
+import { useApi } from '../../hooks/useApi';
 import { cn } from '../../utils/cn';
 import { summarize, type StrategyGroup } from './aggregate';
 import { fmtSigned, pnlClass } from './format';
+import { OptionsOrders } from './OptionsOrders';
 import { PositionCard } from './PositionCard';
+import type { OptionOrdersResponse } from './types';
 import { ClosedToggle, ModeBadge, PnlSummaryCard } from './widgets';
 
 export type DetailView = 'positions' | 'groups';
@@ -25,6 +29,12 @@ export function StrategyDetail({
   setShowClosed: (v: boolean) => void;
 }) {
   const shown = view === 'groups' ? groups : selected ? [selected] : [];
+  // Right-hand pane: Positions (default, unchanged) or Orders. Resets to Positions on re-entry.
+  const [pane, setPane] = useState<'positions' | 'orders'>('positions');
+  const { data: orders } = useApi<OptionOrdersResponse>('/api/options/orders', 5000);
+  const shownIds = new Set(shown.flatMap((g) => g.positions.map((p) => p.positionId)));
+  const orderCount = (orders?.orders ?? []).filter((o) => shownIds.has(o.positionId)).length;
+  const positionCount = shown.reduce((n, g) => n + g.positions.length, 0);
 
   return (
     <div className="flex flex-col lg:flex-row gap-5 items-start">
@@ -76,8 +86,41 @@ export function StrategyDetail({
       </aside>
 
       <div className="flex-1 min-w-0 space-y-4">
-        {shown.length === 0 && <p className="text-gray-500 text-sm py-8 text-center">Nothing to show for this filter</p>}
-        {shown.flatMap((g) => g.positions.map((p) => <PositionCard key={p.positionId} p={p} title={g.name} />))}
+        <div role="tablist" aria-label="Detail view" className="flex gap-7 border-b border-gray-800">
+          {([
+            ['positions', 'Positions', positionCount],
+            ['orders', 'Orders', orderCount],
+          ] as const).map(([v, label, count]) => (
+            <button
+              key={v}
+              role="tab"
+              aria-selected={pane === v}
+              onClick={() => setPane(v)}
+              className={cn(
+                'flex items-center gap-2 min-h-[46px] px-0.5 border-b-2 text-[15px] font-semibold transition-colors',
+                pane === v ? 'border-blue-500 text-white' : 'border-transparent text-gray-400 hover:text-gray-200'
+              )}
+            >
+              {label}
+              <span className="text-xs text-gray-400 bg-gray-800 rounded-full px-2 py-px tabular-nums">{count}</span>
+            </button>
+          ))}
+        </div>
+        {pane === 'orders' ? (
+          <OptionsOrders
+            data={orders}
+            groups={groups}
+            selected={selected}
+            allScope={view === 'groups'}
+            onSelect={onSelect}
+            onAll={() => setView('groups')}
+          />
+        ) : (
+          <>
+            {shown.length === 0 && <p className="text-gray-500 text-sm py-8 text-center">Nothing to show for this filter</p>}
+            {shown.flatMap((g) => g.positions.map((p) => <PositionCard key={p.positionId} p={p} title={g.name} />))}
+          </>
+        )}
       </div>
     </div>
   );

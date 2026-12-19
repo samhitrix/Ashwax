@@ -24,7 +24,8 @@ _IST = ZoneInfo("Asia/Kolkata")
         (datetime(2026, 10, 16, 9, 15, tzinfo=_IST), True),
         (datetime(2026, 10, 16, 14, 35, tzinfo=_IST), True),
         (datetime(2026, 10, 16, 15, 30, tzinfo=_IST), True),
-        (datetime(2026, 10, 16, 15, 31, tzinfo=_IST), False),
+        (datetime(2026, 10, 16, 15, 31, tzinfo=_IST), True),  # F&O trades to 15:45
+        (datetime(2026, 10, 16, 15, 46, tzinfo=_IST), False),
         (datetime(2026, 10, 17, 11, 0, tzinfo=_IST), False),  # Saturday
     ],
 )

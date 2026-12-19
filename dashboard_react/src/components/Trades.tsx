@@ -6,7 +6,11 @@ import { useModeFilterStore } from '../store/modeFilterStore';
 import { ModeToggle } from './ModeToggle';
 import { cn } from '../utils/cn';
 
-interface WeeklyPnL { weeks: Record<string, number>; consecutive_negative: number; halt_threshold: number; halted: boolean }
+interface WeeklyPnL {
+  halt_enabled: boolean; halted: boolean; lookback_days: number; max_loss_pct: number;
+  live_pnl_window: number; live_loss_limit: number;
+  paper_weeks: Record<string, number>; paper_consecutive_negative: number; paper_warn_threshold: number; paper_warning: boolean;
+}
 interface CostErosion { level: string; cost_ratio: number; trade_count: number; reason: string }
 interface PnlBucket { net_pnl: number; trade_count: number; weekly: Record<string, number> }
 type PnlBucketSet = Record<'MIS' | 'CNC' | 'OPTIONS' | 'ALL', PnlBucket>;
@@ -186,10 +190,10 @@ export function Trades() {
         )}
         {weeklyPnl && (
           <div className="mt-3 flex items-center gap-2 text-xs text-gray-500">
-            <span>{weeklyPnl.consecutive_negative} consecutive negative weeks</span>
+            <span>Live last {weeklyPnl.lookback_days}d ₹{weeklyPnl.live_pnl_window.toLocaleString('en-IN', { maximumFractionDigits: 0 })} (halt at −₹{weeklyPnl.live_loss_limit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}{weeklyPnl.halt_enabled ? '' : ', OFF'})</span>
             <span>·</span>
-            <span>Halt after {weeklyPnl.halt_threshold} weeks</span>
-            {weeklyPnl.halted && <span className="text-red-400 font-semibold">· HALTED</span>}
+            <span>{weeklyPnl.paper_consecutive_negative} losing paper weeks (warn at {weeklyPnl.paper_warn_threshold})</span>
+            {weeklyPnl.halted && <span className="text-red-400 font-semibold">· LIVE HALTED</span>}
           </div>
         )}
       </div>

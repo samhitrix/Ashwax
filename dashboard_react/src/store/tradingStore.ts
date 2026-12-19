@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { playAlertSound } from '../utils/alertSound';
+import { playAlertSound, playOrderSound } from '../utils/alertSound';
 import { isOptionPosition } from '../utils/instruments';
 import type {
   Position,
@@ -8,7 +8,6 @@ import type {
   NewsItem,
   MarketContext,
   AgentState,
-  SelfHealingAction,
   TradingInsight,
   OrderMonitorConfig,
 } from '../types/trading';
@@ -25,7 +24,17 @@ let _agentFailStreak = 0; // same debounce for the Active/Stopped badge (agent_s
 // these, opening the dashboard with 5 open orders/alerts already active would
 // fire 5 toasts (and an alarm) for things that aren't new at all.
 let _alertsBaselineSet = false;
-let _ordersBaselineSet = false;
+// Order toasts run in their own fast loop (pollTradeToasts), apart from refreshData.
+let _toastPollInFlight = false;
+let _prevKiteOrders: Order[] | null = null; // null until the first poll sets the baseline
+let _lastOrderSweepAt = 0;
+// Even with no ledger row, re-read both order books this often: a live order placed
+// outside the engine (e.g. by hand in Kite) has no ledger row to wake the loop.
+const ORDER_SWEEP_MS = 10_000;
+// Highest trade_executions ledger id already seen; null until the first poll sets the baseline.
+let _lastExecId: number | null = null;
+// Options leg order ids already seen; null until the first poll sets the baseline.
+let _seenOptionOrders: Set<string> | null = null;
 
 // Single-flight guard: refreshData is called from several overlapping intervals
 // (App global 2s loop + per-tab timers). Without this, each call fires ~16 fetches
@@ -170,7 +179,11 @@ function _detectOrderToasts(prevOrders: Order[], nextOrders: Order[]): ToastItem
   const prevById = new Map(prevOrders.map((o) => [o.id, o]));
   const toasts: ToastItem[] = [];
   for (const o of nextOrders) {
-    const label = `${o.transactionType} ${o.quantity} ${o.tradingSymbol}`;
+    // Kite's order book holds only real orders, so every one of these is LIVE.
+    const exch = String(o.exchange); // Order['exchange'] lists NSE|BSE only; Kite also returns NFO/BFO
+    const seg = exch === 'NFO' || exch === 'BFO' ? 'OPTIONS'
+      : o.product === 'MIS' ? 'INTRADAY' : o.product === 'CNC' ? 'SWING' : o.product;
+    const label = `LIVE · ${seg} · ${o.transactionType} ${o.quantity} ${o.tradingSymbol}`;
     const prev = prevById.get(o.id);
     if (!prev) {
       if (o.status === 'REJECTED') {
@@ -197,6 +210,69 @@ function _detectOrderToasts(prevOrders: Order[], nextOrders: Order[]): ToastItem
     }
   }
   return toasts;
+}
+
+// Orders that never reach Kite's order book -- every PAPER order, and LIVE orders on another
+// broker (Flattrade) -- can't be seen by the diff above. They toast from the DB instead:
+//  - equity (intraday + swing): the execution ledger /api/executions?instrument=EQUITY
+//  - options: every leg order, entry and exit (single-leg stops included), /api/options/orders
+// LIVE Kite orders are skipped here so a live fill never toasts twice.
+const _notKite = (isPaper: boolean, broker: unknown): boolean =>
+  isPaper || (broker != null && broker !== '' && String(broker).toLowerCase() !== 'kite');
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function _equityExecToast(e: any): ToastItem | null {
+  const sym = String(e.symbol ?? '').replace(/^[A-Z]+:/, '');
+  const head = `${e.is_paper ? 'PAPER' : 'LIVE'} · ${e.segment} · ${e.side ?? ''} ${sym} · ${e.strategy ?? ''}`;
+  const qtyPx = e.quantity && e.price ? ` · ${e.quantity} @ ₹${Number(e.price).toFixed(2)}` : '';
+  const pnl = e.pnl != null ? ` · P&L ₹${Number(e.pnl).toFixed(0)}` : '';
+  const why = e.reason ? ` (${e.reason})` : '';
+  switch (e.event) {
+    case 'ORDER_CREATED':
+      return _newToast('INFO', `Order placed: ${head}${qtyPx}`);
+    case 'ENTRY_FILL':
+      return _newToast('INFO', `Order executed: ${head}${qtyPx}`);
+    case 'PARTIAL_EXIT':
+      return _newToast('INFO', `Partial exit executed: ${head}${qtyPx}${pnl}${why}`);
+    case 'FINAL_EXIT':
+      return _newToast('INFO', `Exit executed: ${head}${qtyPx}${pnl}${why}`);
+    case 'SL_MOVE':
+      return _newToast('INFO', `Stop modified: ${head} · ₹${e.old_value ?? '?'} → ₹${e.new_value ?? '?'}`);
+    case 'TARGET_MOVE':
+      return _newToast('INFO', `Target modified: ${head} · ₹${e.old_value ?? '?'} → ₹${e.new_value ?? '?'}`);
+    case 'STATE_CHANGE':
+      // SUBMITTED->FILLED / FILLED->CLOSED already toast as ENTRY_FILL / FINAL_EXIT.
+      if (e.new_value === 'REJECTED') return _newToast('CRITICAL', `Order rejected: ${head}${why}`);
+      if (e.new_value === 'CANCELLED') return _newToast('WARNING', `Order cancelled: ${head}${why}`);
+      if (e.new_value === 'TIMED_OUT') return _newToast('WARNING', `Order timed out (not filled): ${head}`);
+      return null;
+    default:
+      return null;
+  }
+}
+
+// One options leg order from /api/options/orders (src/options/orders_view.py).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function _optionOrderToast(o: any): ToastItem {
+  const sym = String(o.tradingsymbol ?? '').replace(/^[A-Z]+:/, '');
+  const what = o.kind === 'exit' ? 'Exit executed' : 'Order executed';
+  const pnl = o.kind === 'exit' && o.legPnl != null ? ` · leg P&L ₹${Number(o.legPnl).toFixed(0)}` : '';
+  const why = o.kind === 'exit' && o.reason ? ` (${o.reason})` : '';
+  return _newToast(
+    'INFO',
+    `${what}: ${o.isPaper ? 'PAPER' : 'LIVE'} · OPTIONS · ${o.side} ${o.qty} ${sym} @ ₹${Number(o.price ?? 0).toFixed(2)}${pnl}${why}`,
+  );
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function _execToast(e: any): ToastItem | null {
+  // Options position-level events: only the breach (the leg orders toast from /api/options/orders).
+  if (e.instrument === 'OPTIONS') {
+    if (e.event !== 'BREACHED') return null;
+    const sym = String(e.symbol ?? '').replace(/^[A-Z]+:/, '');
+    return _newToast('WARNING', `Short strike breached: ${e.is_paper ? 'PAPER' : 'LIVE'} · OPTIONS · ${sym} · ${e.strategy ?? ''}`);
+  }
+  return _equityExecToast(e);
 }
 
 const EMPTY_MARKET_CONTEXT: MarketContext = {
@@ -250,6 +326,13 @@ export interface AlertItem {
   message: string;
   acknowledged: boolean;
   source?: string;
+  /** Presentation fields (src/infrastructure/alert_display.py). Absent on older alerts. */
+  mode?: 'LIVE' | 'PAPER' | 'SYSTEM';
+  segment?: string;
+  title?: string;
+  reason?: string;
+  action?: string;
+  details?: Record<string, string>;
 }
 
 /** A transient bottom-left notification — a new system alert, or a broker-style
@@ -260,16 +343,49 @@ export interface ToastItem {
   ts: string;
   tier: AlertItem['tier'];
   message: string;
+  /** Set for system-alert toasts, so the popup shows the same tags and wording as the tab. */
+  alert?: AlertItem;
 }
 
-const MAX_TOASTS = 4;
+// 8 so a 4-leg options entry/exit plus another order in the same poll all stay on screen.
+const MAX_TOASTS = 8;
 let _toastSeq = 0;
 function _newToast(tier: ToastItem['tier'], message: string): ToastItem {
   _toastSeq += 1;
   return { id: `t${Date.now()}-${_toastSeq}`, ts: new Date().toLocaleTimeString('en-IN'), tier, message };
 }
 
+/** One sound per order toast (a 4-leg fill plays 4): the alarm for a
+ * rejection (CRITICAL), else the soft order chime. */
+function _orderSound(toasts: ToastItem[]): void {
+  // Operator choice earlier: one sound PER toast, so a 4-leg fill plays 4 sounds.
+  // 450 ms apart: the alarm itself lasts ~0.4 s, so sounds never overlap.
+  toasts.forEach((t, i) => {
+    setTimeout(() => {
+      if (t.tier === 'CRITICAL') playAlertSound('CRITICAL');
+      else playOrderSound();
+    }, i * 450);
+  });
+}
+
+function _pushOrderToasts(
+  set: (fn: (state: { toasts: ToastItem[] }) => { toasts: ToastItem[] }) => void,
+  fresh: ToastItem[],
+): void {
+  if (fresh.length === 0) return;
+  _orderSound(fresh);
+  set((state) => ({ toasts: [...state.toasts, ...fresh].slice(-MAX_TOASTS) }));
+}
+
 /** One broker's health card from /api/session `brokers` (real checks; null = not checked). */
+/** One broker's block from /api/margins. `net` is what can be traded on; `collateral` is all of it. */
+export interface BrokerFunds {
+  available_cash?: number;
+  collateral?: number;
+  net?: number;
+  error?: string;
+}
+
 export interface BrokerCard {
   broker: string;
   label: string;
@@ -292,6 +408,7 @@ interface TradingStore {
   funds: Funds | null;
   kiteConnected: boolean;
   brokerCards: BrokerCard[];
+  brokerFunds: Record<string, BrokerFunds>;
   alerts: OrderMonitoringAlert[];
   systemAlerts: AlertItem[];
   toasts: ToastItem[];
@@ -300,7 +417,6 @@ interface TradingStore {
   news: NewsItem[];
   marketContext: MarketContext;
   agentState: AgentState;
-  selfHealingActions: SelfHealingAction[];
   insights: TradingInsight[];
   orderMonitorConfig: OrderMonitorConfig;
   activeTab: string;
@@ -310,10 +426,10 @@ interface TradingStore {
   setActiveTab: (tab: string) => void;
   selectPosition: (position: Position | null) => void;
   resolveAlert: (alertId: string) => void;
-  executeHealingAction: (actionId: string) => void;
   updateOrderMonitorConfig: (config: Partial<OrderMonitorConfig>) => void;
   updateNewsFilter: (filter: Partial<TradingStore['newsFilter']>) => void;
   refreshData: () => void;
+  pollTradeToasts: () => Promise<void>;
   acknowledgeInsight: (insightId: string) => void;
 }
 
@@ -326,6 +442,7 @@ export const useTradingStore = create<TradingStore>((set) => ({
   funds: null,
   kiteConnected: false,
   brokerCards: [],
+  brokerFunds: {},
   alerts: [],
   systemAlerts: [],
   toasts: [],
@@ -333,7 +450,6 @@ export const useTradingStore = create<TradingStore>((set) => ({
   news: [],
   marketContext: EMPTY_MARKET_CONTEXT,
   agentState: EMPTY_AGENT_STATE,
-  selfHealingActions: [],
   insights: [],
 
   orderMonitorConfig: {
@@ -366,12 +482,6 @@ export const useTradingStore = create<TradingStore>((set) => ({
   resolveAlert: (alertId) => set((state) => ({
     alerts: state.alerts.map((a) =>
       a.id === alertId ? { ...a, actionTaken: true, resolvedAt: new Date() } : a
-    ),
-  })),
-
-  executeHealingAction: (actionId) => set((state) => ({
-    selfHealingActions: state.selfHealingActions.map((a) =>
-      a.id === actionId ? { ...a, status: 'EXECUTING' as const } : a
     ),
   })),
 
@@ -527,26 +637,20 @@ export const useTradingStore = create<TradingStore>((set) => ({
         const nextOrders = rawOrders.map(mapOrder);
 
         set((state) => {
-          // Same first-poll-is-just-a-baseline rule as alerts (see above) — a
-          // dashboard opened with orders already resting must not toast for them.
-          const orderToasts = _ordersBaselineSet
-            ? _detectOrderToasts(state.orders, nextOrders)
-            : [];
-          _ordersBaselineSet = true;
+          // Order toasts are NOT raised here: pollTradeToasts (1 s loop) does it, so a
+          // slow endpoint in this 5 s refresh never delays a toast.
           return {
             positions,
             orders: nextOrders,
             funds,
             kiteConnected,
             brokerCards,
+            brokerFunds: marginRes?.brokers ?? {},
             pnlHistory: _serverCurve
               ? withLivePoint(_serverCurve, dailyPnL)
               : appendPnLPoint(state.pnlHistory, dailyPnL),
             openPnls,
             livePositions,
-            toasts: orderToasts.length
-              ? [...state.toasts, ...orderToasts].slice(-MAX_TOASTS)
-              : state.toasts,
             agentState: {
               ...state.agentState,
               // Same rows as the Open Positions (LIVE) table: equity + option legs + swing.
@@ -569,7 +673,7 @@ export const useTradingStore = create<TradingStore>((set) => ({
         set((state) => ({
           agentState: { ...state.agentState, lastHeartbeat: new Date() },
           // brokerCards cleared too, so no card keeps saying "Connected" on stale data.
-          ...(_connFailStreak >= 2 ? { funds: null, kiteConnected: false, brokerCards: [] } : {}),
+          ...(_connFailStreak >= 2 ? { funds: null, kiteConnected: false, brokerCards: [], brokerFunds: {} } : {}),
         }));
       });
 
@@ -688,6 +792,8 @@ export const useTradingStore = create<TradingStore>((set) => ({
       .then((r) => r.json())
       .then((data: AlertItem[]) => {
         if (!Array.isArray(data)) return;
+        // Supervisor incidents are not part of this page.
+        data = data.filter((a) => !a.id.startsWith('incident-'));
         set((state) => {
           // First poll this session just establishes the baseline — without this,
           // every pre-existing alert from before the page loaded would look "new"
@@ -706,7 +812,7 @@ export const useTradingStore = create<TradingStore>((set) => ({
           }
           const tier = newCritical.some((a) => a.tier === 'EMERGENCY') ? 'EMERGENCY' : 'CRITICAL';
           playAlertSound(tier);
-          const newToasts = newCritical.map((a) => _newToast(a.tier, a.message));
+          const newToasts = newCritical.map((a) => ({ ..._newToast(a.tier, a.message), alert: a }));
           return {
             systemAlerts: data,
             // The nav item blinks until the user actually opens the Alerts tab
@@ -718,10 +824,75 @@ export const useTradingStore = create<TradingStore>((set) => ({
       })
       .catch(() => {/* supervisor not running — silent */});
 
+    // Paper trade toasts from the execution ledger (see _execToast). Newest first.
     // Release the single-flight guard only after every fetch in this cycle settles.
     Promise.allSettled([_p1, _pMkt, _pAlerts]).finally(() => {
       _refreshInFlight = false;
     });
+  },
+
+  pollTradeToasts: async () => {
+    // Every order toast, paper and live (see _equityExecToast / _optionOrderToast /
+    // _detectOrderToasts). Called every 1 s by App. The trade ledger is cheap (~20 ms), so
+    // it is read every tick; the two order books are read only when the ledger moved (or
+    // every ORDER_SWEEP_MS), Kite with fresh=1 (no 4 s cache) and options with ltp=0 (no
+    // price lookup). Result: a toast within ~1 s of the order, like Telegram.
+    if (_toastPollInFlight) return;
+    _toastPollInFlight = true;
+    try {
+      const rows = await fetchT(`${API_BASE}/api/executions?mode=all&limit=50`, 4000).then((r) => r.json());
+      if (!Array.isArray(rows)) return;
+      const maxId = rows.reduce((m: number, e) => Math.max(m, Number(e.id) || 0), _lastExecId ?? 0);
+      const first = _lastExecId === null;
+      const since = _lastExecId ?? maxId;
+      _lastExecId = maxId;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const fresh: any[] = first ? [] : rows.filter((e) => Number(e.id) > since);
+      const toasts: ToastItem[] = fresh
+        .filter((e) => _notKite(e.is_paper, e.exec_broker))
+        .sort((a, b) => Number(a.id) - Number(b.id))
+        .map(_execToast)
+        .filter((t): t is ToastItem => t !== null);
+
+      const now = Date.now();
+      if (first || fresh.length > 0 || now - _lastOrderSweepAt >= ORDER_SWEEP_MS) {
+        _lastOrderSweepAt = now;
+        const [kite, opt] = await Promise.allSettled([
+          fetchT(`${API_BASE}/api/orders${fresh.length > 0 ? '?fresh=1' : ''}`, 4000).then((r) => r.json()),
+          fetchT(`${API_BASE}/api/options/orders?ltp=0`, 4000).then((r) => r.json()),
+        ]);
+        if (kite.status === 'fulfilled' && Array.isArray(kite.value)) {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const next = kite.value.filter((o: any) => o && o.order_id).map(mapOrder);
+          // First read is the baseline: orders already there when the page opened never toast.
+          if (_prevKiteOrders !== null) toasts.push(..._detectOrderToasts(_prevKiteOrders, next));
+          _prevKiteOrders = next;
+        }
+        if (opt.status === 'fulfilled') {
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const legs: any[] = Array.isArray(opt.value?.orders) ? opt.value.orders : [];
+          const ids = new Set(legs.map((o) => String(o.orderId)));
+          if (_seenOptionOrders === null) {
+            _seenOptionOrders = ids;
+          } else {
+            const seen = _seenOptionOrders;
+            toasts.push(
+              ...legs
+                .filter((o) => !seen.has(String(o.orderId)) && _notKite(o.isPaper, o.broker))
+                .sort((a, b) => String(a.at).localeCompare(String(b.at)))
+                .map(_optionOrderToast),
+            );
+            // Union, not replace: the list empties at 00:00 IST and must not re-toast.
+            ids.forEach((id) => seen.add(id));
+          }
+        }
+      }
+      _pushOrderToasts(set, toasts);
+    } catch {
+      /* API down: silent, next tick retries */
+    } finally {
+      _toastPollInFlight = false;
+    }
   },
 
   acknowledgeInsight: (insightId) => set((state) => ({

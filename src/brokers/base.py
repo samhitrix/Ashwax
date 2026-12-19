@@ -181,6 +181,8 @@ class OrderMarginResult:
     total_margin: float
     per_leg: list[float] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    # Before netting: what the broker asks while legs are placed one by one. None = not reported.
+    initial_margin: float | None = None
 
 
 @dataclass

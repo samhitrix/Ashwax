@@ -27,6 +27,8 @@
 
 [data-theme="light"] .bg-\[\#0d1117\] { background-color: #f3f4f6 !important; }
 [data-theme="light"] .bg-\[\#161b22\] { background-color: #ffffff !important; }
+/* Hover cards (options profit-exit bars): their text is darkened below, so the box must go light too. */
+[data-theme="light"] .bg-\[\#1c2128\] { background-color: #ffffff !important; }
 [data-theme="light"] .bg-\[\#0d1117\]\/50 { background-color: #f3f4f680 !important; }
 
 [data-theme="light"] .border-gray-700,
@@ -129,6 +131,12 @@ table thead th { font-weight: 700; }
 [data-theme="dark"] .bg-gray-800,
 [data-theme="dark"] .hover\:bg-gray-800:hover { background-color: #373e47 !important; }
 [data-theme="dark"] .bg-gray-700 { background-color: #444c56 !important; }
+/* Secondary text for the softer cards above: stock gray-500/600 were tuned for the
+ * old near-black cards and fell to 2.6:1 / 1.7:1 on #2d333b, so labels and sub-lines were
+ * near-invisible. Brightened to >= 4.5:1 (WCAG AA) on the card while keeping 300 > 400 > 500 > 600. */
+[data-theme="dark"] .text-gray-400 { color: #b6bfca !important; }
+[data-theme="dark"] .text-gray-500 { color: #a0aab6 !important; }
+[data-theme="dark"] .text-gray-600 { color: #959fab !important; }
 } /* @layer utilities */
 
 [data-theme="dark"] ::-webkit-scrollbar-track { background: #22272e; }

@@ -65,7 +65,11 @@ def exit_reason_label(reason: str) -> str:
 def _clip(text: str) -> str:
     if len(text) <= _TELEGRAM_MAX_CHARS:
         return text
-    return text[: _TELEGRAM_MAX_CHARS - 20] + "\n… (truncated)"
+    # Cut at a line boundary and close any open table: Telegram rejects broken HTML.
+    cut = text[: _TELEGRAM_MAX_CHARS - 30].rsplit("\n", 1)[0]
+    if cut.count("<pre>") > cut.count("</pre>"):
+        cut += "</pre>"
+    return cut + "\n… (truncated)"
 
 
 def _fmt_money(value: float) -> str:
@@ -101,6 +105,21 @@ def format_entry_fill(ev: NotificationEvent) -> str:
     if product:
         lines.append(f"Product: {product}")
     return _clip("\n".join(lines))
+
+
+def format_order_waiting(ev: NotificationEvent) -> str:
+    """A swing order placed but not filled yet (normally an after-market order)."""
+    return _clip(
+        "\n".join(
+            [
+                f"{mode_segment_tag(ev)} 🕘 <b>ORDER WAITING</b> — {escape_html(ev.symbol)} "
+                f"{escape_html(ev.get('direction', ''))}",
+                f"Strategy: {escape_html(ev.get('strategy', ''))}",
+                f"Qty: {escape_html(ev.get('qty', ''))}  @ {_fmt_money(ev.getf('price'))}",
+                "Not bought yet. It can fill once the market is open; an ENTRY message follows if it does.",
+            ]
+        )
+    )
 
 
 def format_entry_rejected(ev: NotificationEvent) -> str:
@@ -143,12 +162,86 @@ def format_llm_health(ev: NotificationEvent) -> str:
     return _clip("\n".join(lines))
 
 
+def format_broker_login(ev: NotificationEvent) -> str:
+    name = escape_html(str(ev.get("broker") or "").replace("_", " ").upper())
+    if ev.get("ok"):
+        return _clip(f"✅ <b>{name} LOGIN OK</b>\nSession is ready for today.")
+    lines = [
+        f"🛑 <b>{name} LOGIN FAILED</b>",
+        f"No {name.title()} orders or data until you log in.",
+    ]
+    if ev.get("detail"):
+        lines.append(escape_html(str(ev.get("detail"))))
+    if ev.get("command"):
+        lines.append(f"Run: <code>{escape_html(str(ev.get('command')))}</code>")
+    return _clip("\n".join(lines))
+
+
 def format_market_holiday(ev: NotificationEvent) -> str:
     name = escape_html(ev.get("name") or "")
     suffix = f" — {name}" if name else ""
     return _clip(
         f"🏖 <b>NSE HOLIDAY</b>{suffix}\nNo trading today. Scans, LLM calls and updates are paused."
     )
+
+
+def format_holiday_list_missing(ev: NotificationEvent) -> str:
+    year = escape_html(str(ev.get("year") or ""))
+    return _clip(
+        f"⚠️ <b>NSE HOLIDAY LIST MISSING FOR {year}</b>\n"
+        "NSE's list could not be fetched yet. Add it to config/holidays/nse_holidays.json and restart.\n"
+        "Until then its holidays are treated as trading days."
+    )
+
+
+def format_holiday_list_updated(ev: NotificationEvent) -> str:
+    lines = ["📅 <b>NSE HOLIDAY LIST</b>"]
+    if ev.get("added"):
+        lines.append("Added from NSE (please check):")
+        lines += [f"• {escape_html(str(a))}" for a in ev.get("added")]
+    if ev.get("not_on_nse"):
+        lines.append("In your file but NOT on NSE, still treated as holidays:")
+        lines += [f"• {escape_html(str(d))}" for d in ev.get("not_on_nse")]
+    return _clip("\n".join(lines))
+
+
+def format_sma445_band_daily(ev: NotificationEvent) -> str:
+    """Daily SMA445 band paper book (the design notes)."""
+
+    def pct(v: object) -> str:
+        return "n/a" if v is None else f"{float(v):+.2f}%"  # type: ignore[arg-type]
+
+    pos = ev.get("open_positions") or []
+    lines = [
+        f"{mode_tag(True)} 📈 <b>SMA445 BAND BOOK</b> {escape_html(ev.get('last_bar') or '')}",
+        f"Since {escape_html(ev.get('start') or '')}: book {pct(ev.get('rule_total_pct'))}"
+        f" | NIFTY {pct(ev.get('nifty_total_pct'))} | EqWt {pct(ev.get('ew_total_pct'))}",
+    ]
+    if ev.get("stale"):
+        lines.append("⚠️ daily candles not updated for today: book is as of the last bar")
+    for title, key in (("Bought today", "bought_today"), ("Sold today", "closed_today")):
+        rows = ev.get(key) or []
+        if rows:
+            lines.append(f"\n<b>{title}</b>")
+            lines += [
+                f"• {escape_html(r['symbol'])} @ {r.get('exit_px') or r.get('entry_px')}"
+                + (f" ({pct(r['ret_pct'])})" if "ret_pct" in r else "")
+                for r in rows
+            ]
+    lines.append(f"\n<b>Open {len(pos)}/{ev.get('slots') or 20}</b>")
+    lines += [
+        f"• {escape_html(p['symbol'])} {pct(p.get('unrealised_pct'))}"
+        f" (exit if a candle's high is below {p.get('exit_level_sma445_low')})"
+        for p in sorted(pos, key=lambda p: -float(p.get("unrealised_pct") or 0))
+    ]
+    for title, key in (
+        ("Buy at next open", "next_open_buys"),
+        ("Sell at next open", "next_open_sells"),
+    ):
+        syms = ev.get(key) or []
+        if syms:
+            lines.append(f"\n<b>{title}:</b> " + ", ".join(escape_html(s) for s in syms))
+    return _clip("\n".join(lines))
 
 
 def format_llm_funnel(ev: NotificationEvent) -> str:
@@ -173,13 +266,25 @@ def format_llm_funnel(ev: NotificationEvent) -> str:
 
 def format_exit(ev: NotificationEvent) -> str:
     tag = mode_segment_tag(ev)
-    reason = exit_reason_label(str(ev.get("reason", "")))
+    reason = escape_html(exit_reason_label(str(ev.get("reason", ""))))
     net_pnl = ev.getf("net_pnl")
     pnl_r = ev.getf("pnl_r")
     entry_px = ev.getf("entry_price")
     exit_px = ev.getf("exit_price")
     qty = ev.get("quantity", "")
     emoji = "🟢" if net_pnl >= 0 else "🔴"
+    leg_pnls = ev.get("leg_pnls")
+    strategy = ev.get("strategy_name")
+    if (
+        strategy
+    ):  # options structure: strategy first, then one line per leg (operator decision)
+        lines = [
+            f"{tag} {emoji} <b>EXIT</b> — <b>{escape_html(strategy)}</b>",
+            f"{escape_html(_bare_symbol(ev.symbol))} · {reason}",
+            f"P&L: <b>{_fmt_pnl(net_pnl)}</b>",
+        ]
+        lines += [f"• {escape_html(x['leg'])}: {_fmt_pnl(float(x['pnl']))}" for x in leg_pnls or []]
+        return _clip("\n".join(lines))
     lines = [
         f"{tag} {emoji} <b>EXIT</b> — {escape_html(ev.symbol)} ({reason})",
     ]
@@ -192,7 +297,6 @@ def format_exit(ev: NotificationEvent) -> str:
         pnl_bits.append(f"{pnl_r:+.2f}R")
     if pnl_bits:
         lines.append("P&L: " + " / ".join(pnl_bits))
-    leg_pnls = ev.get("leg_pnls")
     if leg_pnls and len(leg_pnls) > 1:  # multi-leg structure: show where the total came from
         lines.append(
             "Legs: "
@@ -235,12 +339,15 @@ def format_partial_book(ev: NotificationEvent) -> str:
     if ev.get("realized_pnl") is not None:
         pnl = ev.getf("realized_pnl")
         label = escape_html(ev.get("leg_label") or ev.symbol)
-        why = exit_reason_label(str(ev.get("reason", "")))
+        why = escape_html(exit_reason_label(str(ev.get("reason", ""))))
+        strategy = ev.get("strategy_name")
         lines = [
-            f"{tag} {'🟢' if pnl >= 0 else '🔴'} <b>LEG CLOSED</b> — {label} ({why})",
-            f"{escape_html(ev.get('side', ''))} {escape_html(ev.get('qty', ''))} · "
-            f"{_fmt_money(ev.getf('entry'))} → {_fmt_money(ev.getf('exit'))}",
-            f"Realised: <b>{_fmt_pnl(pnl)}</b>",
+            f"{tag} {'🟢' if pnl >= 0 else '🔴'} <b>LEG CLOSED</b>"
+            + (f" — <b>{escape_html(strategy)}</b>" if strategy else ""),
+            f"{escape_html(ev.get('side', ''))} {label} × {escape_html(ev.get('qty', ''))}",
+            f"Entry {_fmt_money(ev.getf('entry'))} → Exit {_fmt_money(ev.getf('exit'))}",
+            f"P&L: <b>{_fmt_pnl(pnl)}</b>",
+            f"Reason: {why}",
         ]
         return _clip("\n".join(lines))
     booked_qty = ev.get("booked_qty", "")
@@ -261,6 +368,23 @@ def _bare_symbol(symbol: str) -> str:
     space that should go to the actual ticker (found earlier: "NSE:XSTKAQ",
     "JINDALSA" — the real ticker got cut, not the redundant prefix)."""
     return symbol.split(":")[-1]
+
+
+def _price_missing(row: dict[str, object]) -> bool:
+    """The snapshot got no live price for this row (ltp None; see summary.py)."""
+    return row.get("ltp") is None
+
+
+def _price_warning(rows: list[dict[str, object]]) -> list[str]:
+    """A loud first line when any open row has no live price: its P&L is unknown, not 0
+    ."""
+    missing = [r for r in rows if _price_missing(r)]
+    if not missing:
+        return []
+    return [
+        f"⚠️ <b>No live price for {position_count(missing)} of {position_count(rows)} "
+        "open positions</b> — broker price feed down, their P&amp;L is NOT shown/counted"
+    ]
 
 
 def _table_num_compact(value: float, width: int) -> str:
@@ -293,16 +417,19 @@ def _position_table(rows: list[dict[str, object]]) -> str:
         qty = row.get("quantity", "")
         target = _row_float(row, "current_target")
         sl = _row_float(row, "current_sl")
-        ltp = _row_float(row, "ltp")
-        upl = _row_float(row, "unrealized_pnl")
+        if _price_missing(row):
+            ltp_text, upl_text = "n/a".rjust(7), "n/a".rjust(8)
+        else:
+            ltp_text = _table_num_compact(_row_float(row, "ltp"), 7)
+            upl_text = f"{_row_float(row, 'unrealized_pnl'):>+8.2f}"
         body_lines.append(
             f"{sym:<8} {str(qty):>3} {_table_num_compact(target, 7)} "
-            f"{_table_num_compact(sl, 7)} {_table_num_compact(ltp, 7)} {upl:>+8.2f}"
+            f"{_table_num_compact(sl, 7)} {ltp_text} {upl_text}"
         )
     return "<pre>" + escape_html("\n".join(body_lines)) + "</pre>"
 
 
-_SEGMENT_ORDER = ("INTRADAY", "SWING", "OPTIONS")
+_SEGMENT_ORDER = ("SWING", "INTRADAY", "OPTIONS")
 _SEGMENT_LABEL: dict[str, str] = {
     "INTRADAY": "Intraday",
     "SWING": "Swing",
@@ -371,7 +498,8 @@ def _options_table(rows: list[dict[str, object]]) -> str:
             underlying = _bare_symbol(str(row.get("symbol", "")))[:6]
             strike = _row_float(row, "strike")
             opt = f"{str(row.get('instrument_type', ''))[:2]} {str(row.get('direction', ''))[:1]}"
-            ltp = _row_float(row, "ltp")
+            missing = _price_missing(row)
+            ltp = None if missing else _row_float(row, "ltp")
             pnl = _row_float(row, "unrealized_pnl")
             sl = row.get("leg_sl")
             tgt = row.get("leg_target")
@@ -379,7 +507,7 @@ def _options_table(rows: list[dict[str, object]]) -> str:
                 f"{underlying:<6} {strike:>5.0f} {opt:>4} {_table_px(ltp)} "
                 f"{_table_px(sl if isinstance(sl, int | float) else None)} "
                 f"{_table_px(tgt if isinstance(tgt, int | float) else None)} "
-                f"{_pnl_dot(pnl)}{pnl:>+5.0f}"
+                + ("  n/a" if missing else f"{_pnl_dot(pnl)}{pnl:>+5.0f}")
             )
             pos_target, pos_stop = row.get("pos_target"), row.get("pos_stop")
             if isinstance(pos_target, int | float) or isinstance(pos_stop, int | float):
@@ -405,44 +533,75 @@ def _pnl_dot(value: float) -> str:
     return "⚪"
 
 
-def _segment_group_lines(rows: list[dict[str, object]]) -> list[str]:
-    """Rows for ONE mode (paper or live), broken into Intraday/Swing/Options
-    sub-sections, each with its own count and table. Per user request:
-    separation between paper vs live, then intraday vs swing vs options."""
-    lines: list[str] = []
-    by_segment: dict[str, list[dict[str, object]]] = {}
+def _name_pnl_table(items: dict[str, float]) -> str:
+    """One line per symbol / strategy with its rupee P&L, best first."""
+    body = [
+        f"{name[:33]:<33} {pnl:>+10,.0f}"
+        for name, pnl in sorted(items.items(), key=lambda kv: -kv[1])
+    ]
+    return "<pre>" + escape_html("\n".join(body)) + "</pre>"
+
+
+def _open_pnl_by_name(rows: list[dict[str, object]]) -> dict[str, float]:
+    """Open P&L per symbol (equity) or per strategy (options)."""
+    out: dict[str, float] = {}
     for row in rows:
-        seg = str(row.get("segment", "")) or "SWING"
-        by_segment.setdefault(seg, []).append(row)
-    for seg in _SEGMENT_ORDER:
-        group = by_segment.get(seg)
-        if not group:
-            continue
-        label = _SEGMENT_LABEL.get(seg, seg.title())
-        # Options rows are one-per-LEG (see build_options_snapshot), so the
-        # count here must be distinct structures, not leg rows — otherwise a
-        # single 2-leg spread reads as "Options (2)".
-        count = position_count(group)
-        lines.append(f"  <b>{label}</b> ({count})")
-        lines.append(_options_table(group) if seg == "OPTIONS" else _position_table(group))
+        if row.get("segment") == "OPTIONS":
+            name = str(row.get("structure_type", "") or "?")
+        else:
+            name = _bare_symbol(str(row.get("symbol", "")))
+        out[name] = out.get(name, 0.0) + _row_float(row, "unrealized_pnl")
+    return out
+
+
+def _open_tables(seg: str, rows: list[dict[str, object]], by_broker: bool) -> list[str]:
+    """The segment's open positions; with two or more brokers, one labelled table each
+    (rows with no broker, e.g. the options desk, come first, unlabelled)."""
+    table = _options_table if seg == "OPTIONS" else _position_table
+    if not by_broker:
+        return [table(rows)]
+    unlabelled = [r for r in rows if not r.get("broker")]
+    lines = [table(unlabelled)] if unlabelled else []
+    for broker in sorted({str(r["broker"]) for r in rows if r.get("broker")}):
+        lines.append(f"  🏦 <b>{escape_html(broker)}</b>")
+        lines.append(table([r for r in rows if r.get("broker") == broker]))
     return lines
 
 
-def _broker_group_lines(rows: list[dict[str, object]]) -> list[str]:
-    """One mode's rows. With open positions on two or more brokers each broker gets a
-    header (rows with no broker, e.g. the options desk, come first, unlabelled); with at most
-    one broker the output is exactly _segment_group_lines, unchanged."""
-    brokers = sorted({str(r["broker"]) for r in rows if r.get("broker")})
-    if len(brokers) < 2:
-        return _segment_group_lines(rows)
-    lines = (
-        _segment_group_lines([r for r in rows if not r.get("broker")])
-        if any(not r.get("broker") for r in rows)
-        else []
-    )
-    for broker in brokers:
-        lines.append(f"  🏦 <b>{escape_html(broker)}</b>")
-        lines.extend(_segment_group_lines([r for r in rows if r.get("broker") == broker]))
+def _segment_sections(
+    rows: list[dict[str, object]], booked: dict[str, dict[str, float]] | None, *, eod: bool
+) -> list[str]:
+    """Swing, Intraday and Options each in its own section for ONE mode: booked,
+    unrealised, total, then its positions and what was booked today (user request
+    earlier). All three always show. `booked` None = could not be read."""
+    by_broker = len({str(r["broker"]) for r in rows if r.get("broker")}) > 1
+    lines: list[str] = []
+    for seg in _SEGMENT_ORDER:
+        group = [r for r in rows if (str(r.get("segment", "")) or "SWING") == seg]
+        items = None if booked is None else booked.get(seg, {})
+        lines.append(f"\n━━ <b>{_SEGMENT_LABEL[seg]}</b> ({position_count(group)}) ━━")
+        if not group and items == {}:
+            lines.append("  nothing open or booked today")
+            continue
+        unrealized = sum(_row_float(r, "unrealized_pnl") for r in group)
+        if items is None:
+            lines.append("  💰 Booked: n/a")
+            lines.append(f"  📈 Unrealised: {_fmt_money(unrealized)}")
+        else:
+            realized = sum(items.values())
+            total = realized + unrealized
+            lines.append(f"  💰 Booked: {_fmt_money(realized)}")
+            lines.append(f"  📈 Unrealised: {_fmt_money(unrealized)}")
+            lines.append(f"  {_pnl_dot(total)} <b>Total: {_fmt_money(total)}</b>")
+        sold = ["Booked today:", _name_pnl_table(items)] if items else []
+        if eod:
+            lines.extend(sold)
+            if group:
+                lines.extend(["Still open:", _name_pnl_table(_open_pnl_by_name(group))])
+        else:
+            if group:
+                lines.extend(_open_tables(seg, group, by_broker))
+            lines.extend(sold)
     return lines
 
 
@@ -458,19 +617,22 @@ def format_position_update(ev: NotificationEvent) -> str:
     # not get silently skipped because there's no open-position table to go
     # with it (found earlier: a real -₹N live realized loss
     # vanished from the message entirely because LIVE had no open rows).
-    if not rows and not realized_paper and not realized_live:
+    booked_paper = ev.get("booked_items_paper")
+    booked_live = ev.get("booked_items_live")
+    sold_anything = any(v for b in (booked_paper, booked_live) if b for v in b.values())
+    if not rows and not realized_paper and not realized_live and not sold_anything:
         return _clip("📊 <b>Position update</b> — no open positions")
 
     paper_rows = [r for r in rows if bool(r.get("is_paper", True))]
     live_rows = [r for r in rows if not bool(r.get("is_paper", True))]
 
-    lines = ["📊 <b>Position update</b>"]
+    lines = ["📊 <b>Position update</b>", *_price_warning(rows)]
     grand_total = 0.0
-    for tag, group, realized, mode_dot in (
-        (mode_tag(True), paper_rows, realized_paper, "🔵"),  # paper = blue
-        (mode_tag(False), live_rows, realized_live, "🟢"),  # live = green
+    for tag, group, realized, booked, mode_dot in (
+        (mode_tag(True), paper_rows, realized_paper, booked_paper, "🔵"),  # paper = blue
+        (mode_tag(False), live_rows, realized_live, booked_live, "🟢"),  # live = green
     ):
-        if not group and not realized:
+        if not group and not realized and not any((booked or {}).values()):
             continue
         unrealized = sum(_row_float(r, "unrealized_pnl") for r in group)
         mode_total = unrealized + realized
@@ -482,8 +644,8 @@ def format_position_update(ev: NotificationEvent) -> str:
         # actual profit/loss.
         open_count = f"{position_count(group)} open" if group else "no open positions"
         lines.append(f"\n{tag} {mode_dot} {open_count}")
-        if group:
-            lines.extend(_broker_group_lines(group))
+        lines.extend(_segment_sections(group, booked, eod=False))
+        lines.append(f"\n<b>{tag} all segments</b>")
         lines.append(f"  💰 Booked (realized): {_fmt_money(realized)}")
         lines.append(f"  📈 Open (unrealized): {_fmt_money(unrealized)}")
         lines.append(f"  {_pnl_dot(mode_total)} <b>Total today: {_fmt_money(mode_total)}</b>")
@@ -514,14 +676,19 @@ def _eod_mode_lines(stats: dict[str, object]) -> tuple[list[str], float]:
     lines = [
         f"  Trades closed: {trades}  (W {int(num('wins'))} / L {int(num('losses'))}, "
         f"{num('win_rate'):.0f}% win rate)",
-        f"  💰 Booked (realized): {_fmt_money(net_pnl)}  ({num('net_pnl_r'):+.2f}R equity)",
-        f"     Equity {_fmt_money(num('booked_equity'))} · Options {_fmt_money(num('booked_options'))}",
     ]
-    by_strategy = stats.get("options_by_strategy")
-    if isinstance(by_strategy, dict):
-        # One line per options strategy, biggest win first.
-        for strategy, pnl in sorted(by_strategy.items(), key=lambda kv: -float(kv[1])):
-            lines.append(f"       ▸ {escape_html(strategy)} {_fmt_money(float(pnl))}")
+    booked_items = stats.get("booked_items")
+    if isinstance(booked_items, dict):
+        open_rows = stats.get("open_rows")
+        lines.extend(
+            _segment_sections(
+                open_rows if isinstance(open_rows, list) else [], booked_items, eod=True
+            )
+        )
+        lines.append("\n<b>All segments</b>")
+    lines.append(
+        f"  💰 Booked (realized): {_fmt_money(net_pnl)}  ({num('net_pnl_r'):+.2f}R equity)"
+    )
     lines += [
         f"  📈 Open (unrealized, {open_count} carried overnight): {_fmt_money(open_unrealized)}",
         f"  {_pnl_dot(day_total)} <b>Total today: {_fmt_money(day_total)}</b>",
@@ -548,6 +715,9 @@ def format_eod_summary(ev: NotificationEvent) -> str:
     block hid which money was real), same tags/dots as the Position update, then the
     grand total."""
     lines = ["📅 <b>End of day summary</b>"]
+    for key in ("paper", "live"):
+        open_rows = (ev.get(key) or {}).get("open_rows")
+        lines.extend(_price_warning(open_rows if isinstance(open_rows, list) else []))
     grand_total = 0.0
     for key, is_paper, mode_dot in (("paper", True, "🔵"), ("live", False, "🟢")):
         stats = ev.get(key) or {}
@@ -562,6 +732,7 @@ def format_eod_summary(ev: NotificationEvent) -> str:
 _DISPATCH = {
     EventKind.ENTRY_FILL: format_entry_fill,
     EventKind.ENTRY_REJECTED: format_entry_rejected,
+    EventKind.ORDER_WAITING: format_order_waiting,
     EventKind.EXIT: format_exit,
     EventKind.MODIFY_SL: format_modify_sl,
     EventKind.PARTIAL_BOOK: format_partial_book,
@@ -569,8 +740,12 @@ _DISPATCH = {
     EventKind.EOD_SUMMARY: format_eod_summary,
     EventKind.STRATEGY_ERROR: format_strategy_error,
     EventKind.LLM_HEALTH: format_llm_health,
+    EventKind.BROKER_LOGIN: format_broker_login,
     EventKind.LLM_FUNNEL: format_llm_funnel,
     EventKind.MARKET_HOLIDAY: format_market_holiday,
+    EventKind.HOLIDAY_LIST_MISSING: format_holiday_list_missing,
+    EventKind.HOLIDAY_LIST_UPDATED: format_holiday_list_updated,
+    EventKind.SMA445_BAND_DAILY: format_sma445_band_daily,
 }
 
 

@@ -75,7 +75,7 @@ async def test_positions_mapping() -> None:
         "INTRADAY",
     )
     assert (opt.symbol, opt.direction, opt.quantity, opt.product) == (
-        "NIFTY29DEC26P21050",
+        "NIFTY26DEC21050PE",
         "long",
         65,
         "MARGIN",
@@ -211,7 +211,8 @@ async def test_margins_from_limits() -> None:
     assert m.available_cash == 100000.0 - 2000.0 - 30000.0
     assert m.used_margin == 30000.0
     assert m.collateral == 50000.0
-    assert m.equity == m.available_cash + 50000.0
+    assert m.fno_usable == m.available_cash + 50000.0  # what is left to trade
+    assert m.equity == m.fno_usable + 30000.0  # account value: margin in use added back
     assert router.payloads("Limits")[0]["actid"] == "FZ00000"
 
 
@@ -233,3 +234,34 @@ async def test_margins_optional_fields_default_zero() -> None:
     adapter, _, _ = make_adapter({"Limits": {"stat": "Ok", "cash": "1000"}})
     m = await adapter.get_margins()
     assert (m.equity, m.available_cash, m.used_margin, m.collateral) == (1000.0, 1000.0, 0.0, 0.0)
+
+
+async def test_margins_collateral_is_both_fields_but_usable_only_up_to_cash() -> None:
+    limits = {
+        "stat": "Ok",
+        "cash": "2000",
+        "marginused": "500",
+        "collateral": "5000",
+        "brkcollamt": "500000",
+    }
+    adapter, _, _ = make_adapter({"Limits": limits})
+    m = await adapter.get_margins()
+    assert m.collateral == 505000.0  # all of it, as the broker's own screen shows
+    # collateral covers margin only up to the cash: 2 x 2000, less the 500 already used
+    assert m.fno_usable == 3500.0
+    assert m.equity == 4000.0  # account value: the 500 in use added back
+    assert m.available_cash == 1500.0
+
+
+async def test_margins_collateral_is_fully_usable_when_cash_covers_it() -> None:
+    limits = {"stat": "Ok", "cash": "9000", "collateral": "1000", "brkcollamt": "4000"}
+    adapter, _, _ = make_adapter({"Limits": limits})
+    m = await adapter.get_margins()
+    assert (m.collateral, m.equity, m.fno_usable) == (5000.0, 14000.0, 14000.0)
+
+
+async def test_margins_no_cash_means_collateral_is_not_usable() -> None:
+    limits = {"stat": "Ok", "cash": "0", "brkcollamt": "4000"}
+    adapter, _, _ = make_adapter({"Limits": limits})
+    m = await adapter.get_margins()
+    assert (m.collateral, m.equity, m.fno_usable) == (4000.0, 0.0, 0.0)

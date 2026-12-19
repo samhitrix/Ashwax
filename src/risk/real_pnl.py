@@ -47,6 +47,7 @@ _OPTIONS_DEFAULTS: dict[str, float] = {
     "brokerage_flat": 20.0,  # ₹ per executed order
     "stt_sell_pct": 0.0015,  # on premium sold
     "exchange_pct": 0.0003553,  # NSE F&O options, on premium turnover
+    "exchange_pct_bse": 0.000325,  # BSE F&O options (SENSEX/BANKEX), on premium turnover
     "sebi_per_crore": 10.0,
     "stamp_buy_pct": 0.00003,  # on premium bought
     "gst_rate": 0.18,
@@ -205,24 +206,26 @@ def _brokerage_for_leg(turnover: float, c: dict[str, float]) -> float:
 
 
 def options_leg_charges(
-    side: str, premium: float, qty: int, broker: str | None = None
+    side: str, premium: float, qty: int, broker: str | None = None, exchange: str = "NSE"
 ) -> CostBreakdown:
     """Charges for ONE executed option order (a buy or a sell of `qty` units at `premium`).
 
     Brokerage is flat per order; STT is on the sell side only; stamp on the buy side only.
+    `exchange` "BSE" (SENSEX/BANKEX contracts) uses the BSE transaction rate.
     """
     c = rates("options", broker)
     value = premium * qty
     brokerage = c["brokerage_flat"] if value > 0 else 0.0
     stt = value * c["stt_sell_pct"] if side.upper() == "SELL" else 0.0
-    exchange = value * c["exchange_pct"]
+    ex_rate = c["exchange_pct_bse"] if exchange.upper() == "BSE" else c["exchange_pct"]
+    exch_charge = value * ex_rate
     sebi = value / 1_00_00_000 * c["sebi_per_crore"]
     stamp = value * c["stamp_buy_pct"] if side.upper() == "BUY" else 0.0
-    gst = (brokerage + exchange + sebi) * c["gst_rate"]
+    gst = (brokerage + exch_charge + sebi) * c["gst_rate"]
     return CostBreakdown(
         round(brokerage, 2),
         round(stt, 2),
-        round(exchange, 4),
+        round(exch_charge, 4),
         round(sebi, 4),
         round(stamp, 4),
         round(gst, 2),

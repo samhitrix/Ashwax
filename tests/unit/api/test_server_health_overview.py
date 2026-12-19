@@ -46,14 +46,14 @@ async def test_health_overview_merges_tier_multiplier_and_incident(monkeypatch):
                     "invariant_id": "SH_SUSPENDED",
                     "severity": "CRITICAL",
                     "message": "Strategy orb_intraday_smart SUSPENDED score=12 — auto-paused",
-                    "opened_at": "2026-09-03T10:00:00",
+                    "created_at": "2026-09-03T10:00:00",
                 },
                 {
                     "dedup_key": "some_unrelated_incident",
                     "invariant_id": "OTHER_THING",
                     "severity": "WARNING",
                     "message": "unrelated",
-                    "opened_at": "2026-09-03T10:00:00",
+                    "created_at": "2026-09-03T10:00:00",
                 },
             ]
         ),

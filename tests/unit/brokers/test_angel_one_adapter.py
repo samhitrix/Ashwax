@@ -1235,3 +1235,55 @@ def test_normalize_error_delegates() -> None:
         {"exception_type": "TokenException", "message": "bad token", "code": "403"}
     )
     assert err.code == "TOKEN"
+
+
+# --- modify_order speaks the common vocabulary (exchange-stop design earlier) ---
+
+_BOOK_ROW = {
+    "orderid": "ORD9",
+    "variety": "STOPLOSS",
+    "ordertype": "STOPLOSS_LIMIT",
+    "producttype": "CARRYFORWARD",
+    "duration": "DAY",
+    "price": "52.65",
+    "triggerprice": "49.2",
+    "quantity": "75",
+    "tradingsymbol": "TESTIDX01JAN100CE",
+    "symboltoken": "11111",
+    "exchange": "NFO",
+}
+
+
+async def test_modify_maps_common_vocabulary() -> None:
+    adapter = _make_adapter()
+    with (
+        patch.object(adapter._sc, "orderBook", return_value={"data": [_BOOK_ROW]}),
+        patch.object(adapter._sc, "modifyOrder", return_value={"data": {"orderid": "ORD9"}}) as m,
+    ):
+        await adapter.modify_order("ORD9", {"order_type": "LIMIT", "price": 60.0})
+    sent = m.call_args.args[0]
+    assert sent["ordertype"] == "LIMIT"
+    assert sent["price"] == "60.0"
+    assert sent["variety"] == "STOPLOSS"
+    assert (sent["quantity"], sent["symboltoken"], sent["exchange"]) == ("75", "11111", "NFO")
+
+
+async def test_modify_moves_trigger() -> None:
+    adapter = _make_adapter()
+    with (
+        patch.object(adapter._sc, "orderBook", return_value={"data": [_BOOK_ROW]}),
+        patch.object(adapter._sc, "modifyOrder", return_value={"data": {"orderid": "ORD9"}}) as m,
+    ):
+        await adapter.modify_order("ORD9", {"trigger_price": 40.0, "price": 42.8})
+    sent = m.call_args.args[0]
+    assert (sent["triggerprice"], sent["price"], sent["ordertype"]) == (
+        "40.0",
+        "42.8",
+        "STOPLOSS_LIMIT",
+    )
+
+
+async def test_modify_rejects_unknown_param() -> None:
+    adapter = _make_adapter()
+    with pytest.raises(ValueError, match="unsupported"):
+        await adapter.modify_order("ORD9", {"triggerprice": "40"})

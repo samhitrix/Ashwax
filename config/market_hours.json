@@ -3,21 +3,58 @@
   "timezone": "Asia/Kolkata",
   "markets": {
     "nse_equity": {
-      "regular_session": { "open": "09:15", "close": "15:30" },
-      "amo": { "open": "16:00", "close": "08:57" },
+      "regular_session": {
+        "open": "09:15",
+        "close": "15:30"
+      },
+      "_pre_open_note": "Details removed from the public copy.",
+      "pre_open": {
+        "start": "09:00",
+        "order_close": "09:08"
+      },
+      "amo": {
+        "open": "16:00",
+        "close": "08:57"
+      },
       "morning_open_block_minutes": 15,
       "mis_flat_by": "15:10",
       "last_entry_by": "14:30",
       "entry_windows": [
-        { "start": "09:15", "end": "14:30", "allowed": "ALL", "min_llm_confidence": 0.0 },
-        { "start": "14:30", "end": "15:15", "allowed": "SWING", "min_llm_confidence": 0.85 },
-        { "start": "15:15", "end": "15:30", "allowed": "EXIT_ONLY", "min_llm_confidence": 0.0 }
+        {
+          "start": "09:15",
+          "end": "14:30",
+          "allowed": "ALL",
+          "min_llm_confidence": 0.0
+        },
+        {
+          "start": "14:30",
+          "end": "15:15",
+          "allowed": "SWING",
+          "min_llm_confidence": 0.85
+        },
+        {
+          "start": "15:15",
+          "end": "15:30",
+          "allowed": "EXIT_ONLY",
+          "min_llm_confidence": 0.0
+        }
       ]
     },
     "nse_fo": {
-      "regular_session": { "open": "09:15", "close": "15:40" },
-      "amo": { "open": "16:00", "close": "08:57" },
-      "expiry_guardian": { "stage1": "15:00", "stage2": "15:15" },
+      "_note": "Details removed from the public copy.",
+      "regular_session": {
+        "open": "09:15",
+        "close": "15:45"
+      },
+      "expiring_contract_close": "15:30",
+      "amo": {
+        "open": "16:00",
+        "close": "08:57"
+      },
+      "expiry_guardian": {
+        "stage1": "15:00",
+        "stage2": "15:15"
+      },
       "iv_history_close": "15:30"
     }
   },
@@ -27,10 +64,16 @@
     "llm_health_morning": "08:10",
     "llm_health_evening": "16:30",
     "llm_swing_morning_scan": "08:30",
-    "gap_risk_check": { "start": "14:30", "end": "15:00" },
+    "gap_risk_check": {
+      "start": "14:30",
+      "end": "15:00"
+    },
     "daily_ohlcv_download": "16:00",
     "heavy_learning_run": "22:00",
-    "position_update_notifications": { "start": "09:20", "end": "15:30" },
+    "position_update_notifications": {
+      "start": "09:20",
+      "end": "15:30"
+    },
     "closed_fill_sweep": "15:40",
     "eod_summary": "15:50"
   }

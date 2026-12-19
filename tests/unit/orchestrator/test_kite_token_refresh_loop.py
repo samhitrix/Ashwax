@@ -51,6 +51,37 @@ async def _run_one_tick(shared: dict) -> None:
         asyncio.sleep = orig_sleep  # type: ignore[assignment]
 
 
+async def test_pushes_token_someone_else_already_refreshed(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    # Found live earlier the dashboard's own 5-min check refreshed the expired token
+    # first (env/.env now held a VALID token), so this loop saw "valid" and never pushed it
+    # to the trading brokers -- which kept the dead token all day, zero trades.
+    monkeypatch.setattr(kite_auth_mod, "is_token_valid", lambda *_a, **_k: True)
+    monkeypatch.setattr(kite_auth_mod, "auto_refresh", lambda *_a, **_k: "FRESH_FROM_DASHBOARD")
+
+    broker = _FakeKiteBroker()
+    await _run_one_tick({"kite_brokers": [broker]})
+
+    assert broker.tokens == ["FRESH_FROM_DASHBOARD"]
+
+
+async def test_same_token_is_not_pushed_twice(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(kite_auth_mod, "auto_refresh", lambda *_a, **_k: "TOKEN")
+    broker = _FakeKiteBroker()
+    stop = asyncio.Event()
+    ticks = 0
+
+    async def _sleep(*_a, **_k):  # type: ignore[no-untyped-def]
+        nonlocal ticks
+        ticks += 1
+        if ticks == 3:
+            stop.set()
+
+    monkeypatch.setattr(asyncio, "sleep", _sleep)
+    await orch_mod._kite_token_refresh_loop({"kite_brokers": [broker]}, stop)
+
+    assert broker.tokens == ["TOKEN"]
+
+
 async def test_refreshes_every_broker_in_kite_brokers_list(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     monkeypatch.setattr(kite_auth_mod, "is_token_valid", lambda *_a, **_k: False)
     monkeypatch.setattr(kite_auth_mod, "auto_refresh", lambda *_a, **_k: "NEW_TOKEN")
@@ -92,19 +123,15 @@ async def test_no_kite_backed_broker_returns_immediately(monkeypatch) -> None:  
     assert calls == []  # returned before ever checking token validity
 
 
-async def test_valid_token_skips_refresh(monkeypatch) -> None:  # type: ignore[no-untyped-def]
-    refresh_calls: list[str] = []
-    monkeypatch.setattr(kite_auth_mod, "is_token_valid", lambda *_a, **_k: True)
-    monkeypatch.setattr(
-        kite_auth_mod, "auto_refresh", lambda *_a, **_k: refresh_calls.append("x") or "TOKEN"
-    )
+async def test_refresh_failure_pushes_nothing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    def _boom(*_a, **_k):  # type: ignore[no-untyped-def]
+        raise RuntimeError("login page down")
 
+    monkeypatch.setattr(kite_auth_mod, "auto_refresh", _boom)
     broker = _FakeKiteBroker()
-    shared = {"kite_brokers": [broker]}
 
-    await _run_one_tick(shared)
+    await _run_one_tick({"kite_brokers": [broker]})  # must not raise
 
-    assert refresh_calls == []
     assert broker.tokens == []
 
 

@@ -171,9 +171,70 @@ def test_exit_levels_short_premium_total_of_per_leg_stops(monkeypatch) -> None:
     assert out["targetAmount"] == 13500.0
 
 
+def test_exit_levels_weekly_condor_has_no_target_and_uses_its_own_stop(monkeypatch) -> None:
+    from src.options.position_analytics import compute_exit_levels
+
+    _patch_settings(monkeypatch, pas={"credit_profit_target_pct": 50, "credit_stop_loss_pct": 150})
+    meta = {"stop_cost_rupees": 4000.0}
+    out = compute_exit_levels("nifty_weekly_iron_condor", [], 900.0, 900.0, 50000.0, meta=meta)
+    assert out["targetAmount"] is None
+    assert out["stopAmount"] == 3100.0  # closes at cost 4000, i.e. 3100 below the 900 booked credit
+    assert out["stopPct"] == pytest.approx(6.2)
+
+
+def test_exit_levels_weekly_condor_without_stored_stop_shows_none(monkeypatch) -> None:
+    from src.options.position_analytics import compute_exit_levels
+
+    _patch_settings(monkeypatch)
+    out = compute_exit_levels("nifty_weekly_iron_condor", [], 900.0, 900.0, 50000.0)
+    assert out["targetAmount"] is None and out["stopAmount"] is None
+
+
 def test_exit_levels_none_when_no_credit(monkeypatch) -> None:
     from src.options.position_analytics import compute_exit_levels
 
     _patch_settings(monkeypatch)
     out = compute_exit_levels("bear_call_spread", [], 0.0, 0.0, 1000.0)
     assert out["targetAmount"] is None and out["stopAmount"] is None
+
+
+# ── compute_payoff ───────────────────────────────────────────────────────────
+
+
+def _at(points, price):
+    return next(p["pnl"] for p in points if p["price"] == price)
+
+
+def _condor():
+    return [
+        _leg("LP", "PE", 21800, "BUY", 10.0),
+        _leg("SP", "PE", 22000, "SELL", 40.0),
+        _leg("SC", "CE", 23000, "SELL", 40.0),
+        _leg("LC", "CE", 23200, "BUY", 10.0),
+    ]
+
+
+def test_payoff_condor_keeps_credit_inside_and_caps_loss_outside():
+    from src.options.position_analytics import compute_payoff
+
+    out = compute_payoff(_condor(), spot=22500.0)
+
+    assert _at(out, 22000.0) == _at(out, 23000.0) == 60 * 75
+    assert out[0]["pnl"] == out[-1]["pnl"] == _at(out, 21800.0) == -140 * 75
+    assert [p["price"] for p in out] == sorted(p["price"] for p in out)
+
+
+def test_payoff_adds_what_is_already_booked():
+    from src.options.position_analytics import compute_payoff
+
+    out = compute_payoff(_condor(), booked=-500.0, spot=22500.0)
+
+    assert _at(out, 22000.0) == 60 * 75 - 500.0
+
+
+def test_payoff_is_empty_when_it_would_mislead():
+    from src.options.position_analytics import compute_payoff
+
+    assert compute_payoff([]) == []
+    assert compute_payoff(_condor(), strategy_type="call_calendar_spread") == []
+    assert compute_payoff([_leg("F", "FUT", 0, "BUY", 22000.0)]) == []

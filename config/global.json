@@ -137,7 +137,8 @@
         "swing": 80000,
         "intraday": 80000,
         "options": 20000,
-        "background": 20000
+        "background": 20000,
+        "vol_fade_veto": 3000
       },
       "provider_daily_quota": {
         "groq": 200000
@@ -158,8 +159,7 @@
       "model": "gemini-3-flash-preview",
       "models": [
         "gemini-3-flash-preview",
-        "gemini-3.5-flash-lite",
-        "gemini-flash-latest"
+        "gemini-3.5-flash-lite"
       ],
       "model_timeout_seconds": 12,
       "timeout_seconds": 40,
@@ -259,12 +259,37 @@
     "block_regimes": [
       "STRONG_BEAR"
     ],
+    "min_breadth_pct": 50,
+    "_min_breadth_pct_note": "Details removed from the public copy.",
     "_block_regimes_2026_10_06_note": "Details removed from the public copy.",
     "_block_regimes_note": "Details removed from the public copy.",
     "_reentry_cooldown_days_note": "Details removed from the public copy.",
     "_max_calls_per_day_note": "HARD CAP on how many times llm_swing_agent may ASK the LLM per IST day. Counts every call actually SENT (from DB table llm_call_log, written before the call), including calls that fail or are killed mid-flight, and survives restarts. A successful pass also latches the day (one good pass = done), so 2 means: one call, plus at most one retry if the first fails. If the count cannot be read, no call is made.",
     "max_candidates_per_day": 3,
     "max_proposals": 8,
+    "_note": "Details removed from the public copy."
+  },
+  "llm_trader_vol_fade": {
+    "enabled": false,
+    "start_after": "11:30:15",
+    "deadline": "11:36:00",
+    "build_timeout_s": 240,
+    "history_bars": 5000,
+    "min_ready_share": 0.8,
+    "stop_atr_mult": 1.5,
+    "max_stop_pct": 8.0,
+    "fallback_atr_pct": 4.0,
+    "far_target_pct": 50.0,
+    "_book_stop_note": "Details removed from the public copy.",
+    "book_stop": {
+      "mode": "record",
+      "thresholds_pct": [
+        1.0,
+        1.5,
+        2.0,
+        3.0
+      ]
+    },
     "_note": "Details removed from the public copy."
   },
   "llm_intraday": {

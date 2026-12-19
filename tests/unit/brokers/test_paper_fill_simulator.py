@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from src.brokers.adapters.paper.fill_simulator import check_fill, check_gtt_triggers
 from src.brokers.base import OrderRequest
 
@@ -56,10 +57,36 @@ def test_market_fill_sets_correct_order_id() -> None:
 
 def test_limit_buy_fills_when_ltp_at_or_below_price() -> None:
     req = _req(order_type="LIMIT", price=1500.0)
-    filled, fill = check_fill(req, ltp=1499.0, order_id="P-003")
+    filled, fill = check_fill(req, ltp=1490.0, order_id="P-003", slippage_bps=10.0)
     assert filled is True
     assert fill is not None
-    assert fill.price == 1500.0  # filled at limit price
+    assert fill.price == pytest.approx(
+        1491.49
+    )  # marketable: market price + slippage, not the limit
+
+
+def test_marketable_limit_never_fills_worse_than_limit() -> None:
+    buy = check_fill(
+        _req(order_type="LIMIT", price=1500.0), ltp=1499.9, order_id="P", slippage_bps=10.0
+    )
+    sell = check_fill(
+        _req(direction="SELL", order_type="LIMIT", price=1500.0),
+        ltp=1500.1,
+        order_id="P",
+        slippage_bps=10.0,
+    )
+    assert buy[1].price == 1500.0 and sell[1].price == 1500.0  # slippage capped by the limit
+
+
+def test_resting_limit_fills_at_its_limit() -> None:
+    buy = check_fill(_req(order_type="LIMIT", price=1500.0), ltp=1490.0, order_id="P", resting=True)
+    sell = check_fill(
+        _req(direction="SELL", order_type="LIMIT", price=1500.0),
+        ltp=1510.0,
+        order_id="P",
+        resting=True,
+    )
+    assert buy[1].price == 1500.0 and sell[1].price == 1500.0
 
 
 def test_limit_buy_does_not_fill_when_ltp_above_price() -> None:
@@ -71,10 +98,10 @@ def test_limit_buy_does_not_fill_when_ltp_above_price() -> None:
 
 def test_limit_sell_fills_when_ltp_at_or_above_price() -> None:
     req = _req(direction="SELL", order_type="LIMIT", price=1500.0)
-    filled, fill = check_fill(req, ltp=1501.0, order_id="P-005")
+    filled, fill = check_fill(req, ltp=1510.0, order_id="P-005", slippage_bps=10.0)
     assert filled is True
     assert fill is not None
-    assert fill.price == 1500.0
+    assert fill.price == pytest.approx(1508.49)
 
 
 def test_limit_sell_does_not_fill_when_ltp_below_price() -> None:

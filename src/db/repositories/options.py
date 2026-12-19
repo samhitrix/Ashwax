@@ -10,6 +10,7 @@ import json
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
     import asyncpg
@@ -31,6 +32,23 @@ def _serialize_leg(leg: OptionLeg) -> dict[str, object]:
         "delta": leg.delta,
         "product": leg.product,
     }
+
+
+def _closed_leg_pnls(raw: Any) -> list[tuple[date, float]]:
+    """(IST close date, realised rupees) of every closed leg saved in a position's legs JSON."""
+    legs = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    ist = ZoneInfo("Asia/Kolkata")
+    out: list[tuple[date, float]] = []
+    for c in legs.get("closed", []):
+        try:
+            closed_on = datetime.fromisoformat(c["exit_at"]).astimezone(ist).date()
+            qty = int(c.get("lots", 1)) * int(c.get("lot_size", 1))
+            sign = 1.0 if c.get("direction") == "BUY" else -1.0
+            pnl = sign * (float(c["exit_premium"]) - float(c["premium"])) * qty
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append((closed_on, pnl))
+    return out
 
 
 class OptionsRepository:
@@ -732,18 +750,25 @@ class OptionsRepository:
     async def closed_positions_on(self, day: date, *, is_paper: bool) -> list[dict[str, Any]]:
         """Positions closed on IST calendar ``day`` (underlying, strategy_type, realized_pnl
         which is None for an incomplete close) -- the per-trade view of
-        realized_pnl_closed_on, for trade counts / wins / best / worst."""
+        realized_pnl_closed_on, for trade counts / wins / best / worst.
+        ``earlier_legs_pnl`` is the part of realized_pnl from legs closed before ``day``."""
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT underlying, strategy_type, realized_pnl FROM options_positions
+                SELECT underlying, strategy_type, realized_pnl, legs FROM options_positions
                 WHERE status = 'CLOSED' AND is_paper = $1
                   AND (closed_at AT TIME ZONE 'Asia/Kolkata')::date = $2
                 """,
                 is_paper,
                 day,
             )
-        return [dict(r) for r in rows]
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            row = dict(r)
+            legs = row.pop("legs", None)
+            row["earlier_legs_pnl"] = sum(p for d, p in _closed_leg_pnls(legs) if d < day)
+            out.append(row)
+        return out
 
     async def closed_legs_pnl_on(self, day: date, *, is_paper: bool) -> float:
         """Realised rupees from legs closed on IST ``day`` inside positions that are still OPEN (per-leg
@@ -756,9 +781,6 @@ class OptionsRepository:
         self, day: date, *, is_paper: bool
     ) -> dict[str, float]:
         """closed_legs_pnl_on split by strategy_type (strategies with no leg closed that day absent)."""
-        from zoneinfo import ZoneInfo  # noqa: PLC0415
-
-        ist = ZoneInfo("Asia/Kolkata")
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 "SELECT strategy_type, legs FROM options_positions"
@@ -767,19 +789,10 @@ class OptionsRepository:
             )
         out: dict[str, float] = {}
         for r in rows:
-            raw = r["legs"]
-            legs = json.loads(raw) if isinstance(raw, str) else (raw or {})
-            for c in legs.get("closed", []):
-                try:
-                    if datetime.fromisoformat(c["exit_at"]).astimezone(ist).date() != day:
-                        continue
-                    qty = int(c.get("lots", 1)) * int(c.get("lot_size", 1))
-                    sign = 1.0 if c.get("direction") == "BUY" else -1.0
-                    pnl = sign * (float(c["exit_premium"]) - float(c["premium"])) * qty
-                except (KeyError, TypeError, ValueError):
-                    continue
-                key = str(r["strategy_type"])
-                out[key] = out.get(key, 0.0) + pnl
+            for closed_on, pnl in _closed_leg_pnls(r["legs"]):
+                if closed_on == day:
+                    key = str(r["strategy_type"])
+                    out[key] = out.get(key, 0.0) + pnl
         return out
 
     async def delete_duplicate_open_positions(
@@ -814,6 +827,8 @@ class OptionsRepository:
         rows restored ON HOLD: real positions awaiting the operator, which must neither be
         deleted nor turn a newer, real row into a "duplicate").
         """
+        if not is_paper:
+            return []  # a live row is a broker position: deleting it would orphan the legs
         async with self._pool.acquire() as conn:
             rows = await conn.fetch(
                 """
@@ -878,6 +893,161 @@ class OptionsRepository:
             )
         return row is not None
 
+    async def book_realized_pnl_opened_closed_on(
+        self, *, strategy_types: list[str], is_paper: bool, day: date
+    ) -> float:
+        """Sum of realized_pnl of positions of ``strategy_types`` (one mode) opened AND closed on IST ``day``
+        -- the already-booked part of the options daily book MTM (src/options/options_daily_book_exit.py).
+        """
+        async with self._pool.acquire() as conn:
+            val = await conn.fetchval(
+                """
+                SELECT COALESCE(SUM(realized_pnl), 0) FROM options_positions
+                WHERE strategy_type = ANY($1::text[]) AND is_paper = $2 AND status <> 'OPEN'
+                  AND (opened_at AT TIME ZONE 'Asia/Kolkata')::date = $3
+                  AND (closed_at AT TIME ZONE 'Asia/Kolkata')::date = $3
+                """,
+                strategy_types,
+                is_paper,
+                day,
+            )
+        return float(val or 0.0)
+
+    async def load_daily_book_exit(self, day: date) -> dict[str, dict[str, Any]]:
+        """options_daily_book_exit rows of ``day`` keyed by book ('paper' / 'live'); {} when none (migration 095)."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT book, peak_margin, touches, target_hit, exited FROM options_daily_book_exit WHERE day = $1",
+                day,
+            )
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            touches, hit = r["touches"], r["target_hit"]
+            out[r["book"]] = {
+                "peak_margin": float(r["peak_margin"] or 0.0),
+                "touches": json.loads(touches) if isinstance(touches, str) else (touches or {}),
+                "target_hit": json.loads(hit) if isinstance(hit, str) else hit,
+                "exited": bool(r["exited"]),
+            }
+        return out
+
+    async def save_daily_book_exit(self, day: date, book: str, state: dict[str, Any]) -> None:
+        """Upsert one book's day state (options_daily_book_exit, migration 095)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO options_daily_book_exit (day, book, peak_margin, touches, target_hit, exited, updated_at)
+                VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, now())
+                ON CONFLICT (day, book) DO UPDATE SET peak_margin = EXCLUDED.peak_margin,
+                    touches = EXCLUDED.touches, target_hit = EXCLUDED.target_hit, exited = EXCLUDED.exited,
+                    updated_at = now()
+                """,
+                day,
+                book,
+                float(state.get("peak_margin") or 0.0),
+                json.dumps(state.get("touches") or {}),
+                json.dumps(state["target_hit"]) if state.get("target_hit") is not None else None,
+                bool(state.get("exited")),
+            )
+
+    async def load_active_kill_switch(self, day: date) -> list[dict[str, Any]]:
+        """Today's not-resumed OPTIONS KILL SWITCH rows, oldest first (options_kill_switch, migration 098)."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT id, requested_at, scope, position_ids, status, result, pause_entries FROM options_kill_switch "
+                "WHERE block_day = $1 AND resumed_at IS NULL ORDER BY id",
+                day,
+            )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            ids, res = r["position_ids"], r["result"]
+            out.append(
+                {
+                    "id": int(r["id"]),
+                    "requested_at": r["requested_at"],
+                    "scope": r["scope"],
+                    "position_ids": json.loads(ids) if isinstance(ids, str) else list(ids or []),
+                    "status": r["status"],
+                    "result": json.loads(res) if isinstance(res, str) else dict(res or {}),
+                    "pause_entries": bool(r["pause_entries"]),  # migration 102
+                }
+            )
+        return out
+
+    async def update_kill_switch(self, row_id: int, status: str, result: dict[str, Any]) -> None:
+        """Write one kill-switch row's progress (options_kill_switch, migration 098)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE options_kill_switch SET status = $2, result = $3::jsonb, updated_at = now() WHERE id = $1",
+                row_id,
+                status,
+                json.dumps(result),
+            )
+
+    async def save_desk_status(
+        self, day: date, underlying: str, book: str, st: dict[str, Any]
+    ) -> None:
+        """Upsert one seller-desk why-no-trade row (options_desk_status, migration 096)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO options_desk_status (day, underlying, book, refused_cycles, first_refused_at,
+                    last_reason, last_at, last_entry_at, alerted, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+                ON CONFLICT (day, underlying, book) DO UPDATE SET refused_cycles = EXCLUDED.refused_cycles,
+                    first_refused_at = EXCLUDED.first_refused_at, last_reason = EXCLUDED.last_reason,
+                    last_at = EXCLUDED.last_at, last_entry_at = EXCLUDED.last_entry_at,
+                    alerted = EXCLUDED.alerted, updated_at = now()
+                """,
+                day,
+                underlying,
+                book,
+                int(st.get("refused_cycles") or 0),
+                st.get("first_refused_at"),
+                st.get("last_reason"),
+                st.get("last_at"),
+                st.get("last_entry_at"),
+                bool(st.get("alerted")),
+            )
+
+    async def load_desk_book_levels(self) -> dict[str, dict[str, Any]]:
+        """Seller desk book level state per book (options_desk_book_levels, migration 099)."""
+        async with self._pool.acquire() as conn:
+            rows = await conn.fetch("SELECT book, state FROM options_desk_book_levels")
+        return {
+            r["book"]: (json.loads(r["state"]) if isinstance(r["state"], str) else dict(r["state"]))
+            for r in rows
+        }
+
+    async def save_desk_book_levels(self, book: str, state: dict[str, Any]) -> None:
+        """Upsert one book's seller desk level state (options_desk_book_levels, migration 099)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO options_desk_book_levels (book, state, updated_at) VALUES ($1, $2::jsonb, now())
+                ON CONFLICT (book) DO UPDATE SET state = EXCLUDED.state, updated_at = now()
+                """,
+                book,
+                json.dumps(state),
+            )
+
+    async def insert_daily_book_exit_sample(
+        self, ts: datetime, book: str, mtm: float, margin_base: float, open_positions: int
+    ) -> None:
+        """One once-a-minute book MTM sample (options_daily_book_exit_samples, migration 095)."""
+        async with self._pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO options_daily_book_exit_samples (ts, book, mtm, margin_base, open_positions)
+                VALUES ($1, $2, $3, $4, $5) ON CONFLICT (ts, book) DO NOTHING
+                """,
+                ts,
+                book,
+                mtm,
+                margin_base,
+                open_positions,
+            )
+
     async def set_legs_meta(self, position_id: str, meta: dict[str, Any]) -> None:
         """Merge ``meta`` into the position's legs JSON under "meta" (rules frozen at entry:
         per-leg SL %, exit time, LLM shadow verdict). Safe: restore only reads known keys."""
@@ -928,7 +1098,7 @@ class OptionsRepository:
             rows = await conn.fetch(
                 f"""
                 SELECT position_id, underlying, strategy_type, legs, expiry,
-                       net_credit, entry_margin, opened_at, adjustments_count,
+                       net_credit, max_loss, entry_margin, opened_at, adjustments_count,
                        entry_delta, entry_gamma, entry_theta, entry_vega,
                        entry_regime, entry_atm_iv, entry_spot, entry_short_delta, was_breached,
                        peak_unrealized_pnl, is_paper, exec_broker
@@ -998,7 +1168,7 @@ class OptionsRepository:
             await conn.execute(
                 """
                 UPDATE options_positions
-                SET legs = $2::jsonb, adjustments_count = $3
+                SET legs = COALESCE(legs, '{}'::jsonb) || $2::jsonb, adjustments_count = $3
                 WHERE position_id = $1
                 """,
                 position_id,

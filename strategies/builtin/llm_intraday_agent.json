@@ -27,8 +27,9 @@
         "type": "INDICATOR",
         "indicator": "RSI",
         "period": 14,
-        "condition": "value_above",
-        "threshold": 1000
+        "condition": "value_between",
+        "min": 1000,
+        "max": 2000
       }
     ]
   },

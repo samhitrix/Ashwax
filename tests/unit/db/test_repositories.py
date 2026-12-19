@@ -199,6 +199,20 @@ class TestSupervisorRepository:
         inc_id = await repo.open_incident("INV_C2_FLOOR", "INV_C2", "CRITICAL", "Floor breached")
         assert inc_id == 5
 
+    async def test_open_incident_is_idempotent_sql(self) -> None:
+        pool = _pool(fetchval=7)
+        from src.db.repositories.supervisor import SupervisorRepository
+
+        repo = SupervisorRepository(pool)
+        assert await repo.open_incident("K", "INV", "CRITICAL", "m") == 7
+        sql = pool.acquire.return_value.__aenter__.return_value.fetchval.call_args.args[0]
+        assert "ON CONFLICT (dedup_key) WHERE lifecycle = 'OPEN'" in sql
+        assert "DO UPDATE" in sql
+        set_clause = sql.split("DO UPDATE", 1)[1]
+        assert "severity = EXCLUDED.severity" in set_clause
+        assert "remediation_hint = EXCLUDED.remediation_hint" in set_clause
+        assert "message = EXCLUDED.message" in set_clause
+
     async def test_resolve_incident_calls_execute(self) -> None:
         from src.db.repositories.supervisor import SupervisorRepository
 

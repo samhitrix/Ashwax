@@ -399,6 +399,10 @@ async def test_reconciler_never_deletes_hosted_strategy_rows() -> None:
         EXPIRY_DAY_TYPE,
         SHORT_PREMIUM_TYPE,
         SHORT_PREMIUM2_TYPE,
+        "options_intraday_sensex_straddle",
+        "options_intraday_nifty_straddle",
+        sd.WEEKLY_CONDOR_TYPE,
+        "options_trend_call_buyer",
     }
 
 

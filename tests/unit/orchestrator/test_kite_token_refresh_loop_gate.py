@@ -33,7 +33,7 @@ async def test_loop_runs_when_kite_api_key_set(monkeypatch) -> None:  # type: ig
     monkeypatch.setenv("KITE_API_KEY", "k")
     checks: list[str] = []
     monkeypatch.setattr(
-        kite_auth_mod, "is_token_valid", lambda *_a, **_k: checks.append("x") or True
+        kite_auth_mod, "auto_refresh", lambda *_a, **_k: checks.append("x") or "TOKEN"
     )
     stop = asyncio.Event()
     task = asyncio.create_task(

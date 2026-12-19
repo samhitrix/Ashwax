@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -74,6 +74,8 @@ class Alert:
     source: str = ""
     acknowledged: bool = False
     resolved: bool = False
+    # Optional Alerts-tab presentation: mode, segment, title, reason, action, details.
+    display: dict[str, Any] = field(default_factory=dict)
 
     @property
     def policy(self) -> TierPolicy:
@@ -82,6 +84,7 @@ class Alert:
     def to_item(self) -> dict[str, Any]:
         """Serialize to the dashboard AlertItem contract."""
         return {
+            **self.display,
             "id": self.id,
             "ts": self.ts,
             "tier": self.tier.value,
@@ -119,7 +122,13 @@ class AlertManager:
         self._order: list[str] = []  # preserves raise order
         self.on_change: Callable[[], None] | None = None
 
-    def raise_alert(self, tier: AlertTier, message: str, source: str = "") -> Alert:
+    def raise_alert(
+        self,
+        tier: AlertTier,
+        message: str,
+        source: str = "",
+        display: dict[str, Any] | None = None,
+    ) -> Alert:
         """Create and store a new alert. Returns the Alert."""
         alert = Alert(
             id=uuid.uuid4().hex[:12],
@@ -127,6 +136,7 @@ class AlertManager:
             tier=tier,
             message=message,
             source=source,
+            display=display or {},
         )
         self._alerts[alert.id] = alert
         self._order.append(alert.id)

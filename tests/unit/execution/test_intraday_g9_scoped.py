@@ -40,7 +40,11 @@ class _Lifecycle:
 
 def _sig() -> SimpleNamespace:
     return SimpleNamespace(
-        entry_price=100.0, sl=99.0, target=102.5, direction=SimpleNamespace(value="LONG")
+        entry_price=100.0,
+        sl=99.0,
+        target=102.5,
+        confidence=0.6,
+        direction=SimpleNamespace(value="LONG"),
     )
 
 
@@ -73,6 +77,13 @@ def _shared(**kw: Any) -> tuple[dict[str, Any], _Lifecycle, dict[str, Any]]:
             max_risk_per_trade_pct_ceiling=0.0,
             mis_leverage=5.0,
             llm_gate_required={"llm_intraday_agent": True, "news_catalyst_momentum": False},
+            # no daily trade cap unless a test sets one (_cap_ctx)
+            max_intraday_trades_per_day=0,
+            intraday_trades_today=0,
+            mode_engine_trades_today={},
+            max_intraday_per_strategy=0,
+            intraday_per_strategy_overrides={},
+            per_strategy_trades_today={},
         ),
     }
     shared.update(kw)
@@ -151,3 +162,49 @@ async def test_unlisted_strategy_path_unchanged(monkeypatch: pytest.MonkeyPatch)
     assert await _run(shared, strategy="news_catalyst_momentum") is not None
     assert clients == []
     assert len(lc.calls) == 1
+
+
+def _cap_ctx(shared: dict[str, Any], placed_today: int) -> None:
+    ctx = shared["crm_ctx"]
+    ctx.llm_bypass = False
+    ctx.max_intraday_trades_per_day = 0
+    ctx.intraday_trades_today = 0
+    ctx.mode_engine_trades_today = {}
+    ctx.max_intraday_per_strategy = 3
+    ctx.intraday_per_strategy_overrides = {}
+    ctx.per_strategy_trades_today = {
+        "news_catalyst_momentum": placed_today,
+        "llm_intraday_agent": placed_today,
+    }
+
+
+@pytest.mark.asyncio  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "strategy", ["news_catalyst_momentum", "llm_intraday_agent"]
+)
+async def test_no_llm_review_once_daily_trade_cap_is_reached(
+    monkeypatch: pytest.MonkeyPatch, strategy: str
+) -> None:
+    """G7 refuses the trade anyway, so the review is a wasted call. The CRM must still be the
+    one that refuses it (also for a gate-required strategy: no "no verdict" skip)."""
+    shared, _, captured = _shared(intraday_g9_llm=MagicMock(), g9_llm=MagicMock())
+    _cap_ctx(shared, placed_today=3)
+    clients = _patch_evaluate(monkeypatch, evaluated=True)
+
+    await _run(shared, strategy=strategy)
+
+    assert clients == []
+    assert captured["sig"].strategy_name == strategy
+
+
+@pytest.mark.asyncio  # type: ignore[misc]
+async def test_llm_review_still_runs_below_daily_trade_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared, _, _ = _shared(g9_llm=MagicMock())
+    _cap_ctx(shared, placed_today=2)
+    clients = _patch_evaluate(monkeypatch, evaluated=True)
+
+    await _run(shared, strategy="news_catalyst_momentum")
+
+    assert len(clients) == 1

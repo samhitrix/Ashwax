@@ -31,6 +31,9 @@ EXECUTION_CONFIG = Path(__file__).resolve().parents[4] / "config" / "execution.j
 # may sit. A FRACTION: 0.005 = 0.5%. Wider fills more reliably in a fast market but
 # allows more slippage; narrower risks no fill (the order then rests as a limit).
 DEFAULT_PROTECTION_BAND = 0.005
+# Options move far more than shares between the quote and the order (live stop slippage
+# has a median of about 2%), so their first price is wider.
+DEFAULT_OPTION_BAND = 0.02
 # Above 5% a typo (e.g. 0.5 meaning "0.5%") would allow a 50% slippage band.
 MAX_PROTECTION_BAND = 0.05
 
@@ -57,6 +60,14 @@ ORDER_TYPE_TO_PRCTYP: dict[str, str] = {
     "SL-M": "SL-LMT",
 }
 REMARKS_MAX = 20  # mirrors Angel's ordertag cap; Flattrade's own limit is undocumented
+# Ends the tag of an order asked for as SL-M. Flattrade only holds an SL-LMT, so the tag
+# is what remembers (across restarts) that this stop must fill at whatever the market is.
+STOP_MARKET_MARK = "_SLM"
+
+
+def is_stop_market(remarks: Any) -> bool:
+    """True for the tag `<base>_SLM-<uid>`."""
+    return str(remarks or "").rsplit("-", 1)[0].endswith(STOP_MARKET_MARK)
 
 
 def round_to_tick(price: float | Decimal, tick: Decimal, mode: str) -> Decimal:
@@ -100,27 +111,29 @@ def validate_band(value: Any) -> float:
     return band
 
 
-def load_protection_band(path: Path = EXECUTION_CONFIG) -> float:
-    """`flattrade.market_protection_band_pct` from config/execution.json.
+def load_protection_band(
+    path: Path = EXECUTION_CONFIG,
+    key: str = "market_protection_band_pct",
+    default: float = DEFAULT_PROTECTION_BAND,
+) -> float:
+    """`flattrade.<key>` from config/execution.json.
 
-    A missing file or key gives DEFAULT_PROTECTION_BAND; an unreadable file or an
+    A missing file or key gives `default`; an unreadable file or an
     invalid value raises ValueError (a risk parameter must never be silently wrong).
     """
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        _log.warning(
-            "flattrade_band_config_missing path=%s using default=%s", path, DEFAULT_PROTECTION_BAND
-        )
-        return DEFAULT_PROTECTION_BAND
+        _log.warning("flattrade_band_config_missing path=%s using default=%s", path, default)
+        return default
     try:
         cfg = json.loads(text)
     except ValueError as exc:
         raise ValueError(f"{path}: not valid JSON ({exc})") from exc
     block = cfg.get("flattrade") if isinstance(cfg, dict) else None
-    if not isinstance(block, dict) or "market_protection_band_pct" not in block:
-        return DEFAULT_PROTECTION_BAND
-    return validate_band(block["market_protection_band_pct"])
+    if not isinstance(block, dict) or key not in block:
+        return default
+    return validate_band(block[key])
 
 
 def check_enabled(details: dict[str, Any], prctyp: str, prd: str, exch: str) -> None:

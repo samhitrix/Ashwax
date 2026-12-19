@@ -1061,6 +1061,8 @@ def test_partial_at_2r_then_trail_second_half():
         {"open": closes, "high": highs, "low": lows, "close": closes, "volume": [1_000_000.0] * n},
         index=idx,
     )
+    # The pullback happens inside the last bar; opening at 105 would gap past the stop.
+    df.loc[idx[-1], ["open", "high"]] = 111.0
     compiled = USSCompiler().compile(JSONParser().parse(_PARTIAL_2R_SPEC))
     signals = compiled.generate_backtest_signals(df)
 
@@ -1092,7 +1094,7 @@ def _cost_signals(n: int = 30, pnl_r: float = 1.0) -> list:
 
 def test_cost_model_zero_is_noop():
     signals = _cost_signals(pnl_r=1.0)
-    res = BacktestEngine()._score("s", signals)
+    res = BacktestEngine(cost_pct=0.0)._score("s", signals)
     assert res.expectancy_r == pytest.approx(1.0)
 
 

@@ -87,7 +87,12 @@ def test_short_premium_lots_use_the_brokers_daily_cap() -> None:
     from src.options.structure_selector import OptionLeg
 
     cfg = SimpleNamespace(
-        lots=0, max_lots=100, risk_fraction_of_daily_cap=1.0, sl_pct_ce=100.0, sl_pct_pe=100.0
+        lots=0,
+        max_lots=100,
+        risk_fraction_of_daily_cap=1.0,
+        sl_pct_ce=100.0,
+        sl_pct_pe=100.0,
+        registry_name="options_intraday_short_premium",
     )
     leg = OptionLeg(
         tradingsymbol="NFO:NIFTY24000CE",

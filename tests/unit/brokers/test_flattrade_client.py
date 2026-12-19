@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from src.brokers import rate_limiter
 from src.brokers.adapters.flattrade.client import (
     ORDER_ENDPOINTS,
     FlattradeClient,
@@ -228,8 +230,11 @@ async def test_token_never_in_log_records(caplog: pytest.LogCaptureFixture) -> N
 
 
 def test_flattrade_rate_limit_numbers_match_findings() -> None:
-    assert FLATTRADE_RATE_LIMITS["order"] == (10, 40)
-    assert FLATTRADE_RATE_LIMITS["general"] == (40, 200)
+    """The account refuses an 11th request in a second, whatever the endpoint, so the
+    two lanes together stay under 10 with one spare for network bunching."""
+    assert FLATTRADE_RATE_LIMITS["order"] == (4, 40)
+    assert FLATTRADE_RATE_LIMITS["general"] == (5, 200)
+    assert sum(per_s for per_s, _ in FLATTRADE_RATE_LIMITS.values()) <= 9
 
 
 async def test_41_order_acquisitions_take_at_least_60s() -> None:
@@ -240,13 +245,13 @@ async def test_41_order_acquisitions_take_at_least_60s() -> None:
     assert clock.now >= 60.0
 
 
-async def test_order_bucket_allows_burst_of_10_then_waits_for_next_second() -> None:
+async def test_order_bucket_allows_a_four_leg_burst_then_waits_for_next_second() -> None:
     clock = FakeClock()
     limiter = RateLimiter.for_flattrade(clock=clock, sleep=clock.sleep)
-    for _ in range(10):
+    for _ in range(4):
         assert await limiter.acquire("order") == 0.0
     assert clock.now == 0.0
-    await limiter.acquire("order")  # 11th in the same second must wait
+    await limiter.acquire("order")  # 5th in the same second must wait
     assert clock.now >= 1.0
 
 
@@ -267,9 +272,30 @@ async def test_no_one_second_window_exceeds_per_second_cap() -> None:
         stamps.append(clock.now)
     for i, t in enumerate(stamps):
         in_window = [s for s in stamps[i:] if s < t + 1.0]
-        assert len(in_window) <= 40
+        assert len(in_window) <= 5
         in_minute = [s for s in stamps[i:] if s < t + 60.0]
         assert len(in_minute) <= 200
+
+
+async def test_an_order_never_queues_behind_price_requests() -> None:
+    clock = FakeClock()
+    limiter = RateLimiter.for_flattrade(clock=clock, sleep=clock.sleep)
+    for _ in range(5):
+        await limiter.acquire("general")
+    assert await limiter.acquire("order") == 0.0
+
+
+async def test_every_connection_in_the_program_shares_one_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The limit is per account: the data provider and the broker must not each get one."""
+    monkeypatch.setattr(
+        rate_limiter, "_FLATTRADE_PROCESS_BUCKETS", rate_limiter._flattrade_buckets(time.monotonic)
+    )
+    provider, broker = RateLimiter.for_flattrade(), RateLimiter.for_flattrade()
+    for _ in range(4):
+        assert await provider.acquire("order") == 0.0
+    assert await broker.acquire("order") > 0.0
 
 
 # ── session marker is case-insensitive (review M5) ────────────────────────────
@@ -460,3 +486,20 @@ def test_rate_limiter_rejects_buckets_for_unknown_category() -> None:
 
     with pytest.raises(ValueError, match="unknown categories"):
         RateLimiter({"general": 1.0}, buckets={"order": SlidingWindowBucket([(1, 1.0)])})
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "level"),
+    [("GetPendingGTTOrder", logging.DEBUG), ("TPSeries", logging.WARNING)],
+)
+async def test_empty_book_reply_is_not_logged_as_a_failure(
+    caplog: pytest.LogCaptureFixture, endpoint: str, level: int
+) -> None:
+    """An empty account book comes back as 'no data' (the adapter reads it as empty): DEBUG.
+    The same words on a non-book endpoint (candles) stay a WARNING."""
+    caplog.set_level(logging.DEBUG)
+    client, _ = _client({"stat": "Not_Ok", "emsg": 'Error Occurred : 5 "no data"'})
+    with pytest.raises(FlattradeError):
+        await client.call(endpoint, {})
+    failed = [r for r in caplog.records if "flattrade_call_failed" in r.getMessage()]
+    assert [r.levelno for r in failed] == [level]

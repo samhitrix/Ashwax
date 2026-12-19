@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from ...risk.real_pnl import ProductType, calculate_real_pnl
 from ..uss.compiler import BacktestSignal, CompiledStrategy
 from ..uss.schema import Direction
 
@@ -46,6 +47,17 @@ class BacktestResult:
         )
 
 
+_SLIPPAGE_PCT_PER_SIDE = 0.05  # the paper fill simulator's 5 bps
+_REF_PRICE, _REF_QTY = 1000.0, 100  # a fixed-size trade, to turn flat charges into a percent
+
+
+def default_cost_pct(intraday: bool) -> float:
+    """Round-trip cost as a percent of entry value: broker charges plus slippage."""
+    product = ProductType.INTRADAY if intraday else ProductType.DELIVERY
+    charges = calculate_real_pnl("", _REF_PRICE, _REF_PRICE, _REF_QTY, product).costs.total
+    return charges / (_REF_PRICE * _REF_QTY) * 100.0 + 2 * _SLIPPAGE_PCT_PER_SIDE
+
+
 _MIN_TRADES = 20
 _MIN_WIN_RATE = 0.35
 _MIN_PF = 1.30
@@ -57,10 +69,10 @@ class BacktestEngine:
 
     cost_pct: round-trip transaction cost (brokerage + STT + fees + slippage)
     as a percent of trade notional, converted to R per trade via the trade's
-    own stop distance. Default 0.0 preserves historical (pre-cost) scoring.
+    own stop distance. None (the default) uses default_cost_pct; 0.0 is free.
     """
 
-    def __init__(self, cost_pct: float = 0.0) -> None:
+    def __init__(self, cost_pct: float | None = None) -> None:
         self._cost_pct = cost_pct
 
     def run(
@@ -72,9 +84,12 @@ class BacktestEngine:
         if market_df is not None:
             strategy.set_market_context(market_df)
         signals = strategy.generate_backtest_signals(df)
-        return self._score(strategy.spec.meta.name, signals)
+        intraday = strategy.spec.intraday is not None
+        return self._score(strategy.spec.meta.name, signals, intraday)
 
-    def _score(self, name: str, signals: list[BacktestSignal]) -> BacktestResult:
+    def _score(
+        self, name: str, signals: list[BacktestSignal], intraday: bool = False
+    ) -> BacktestResult:
         # Score on trade LEGS, not positions: a partial-booked position closes in
         # two legs (50% @ partial_r, remaining 50% at its exit), which TradingView
         # and broker statements count as separate trades. Strategies without
@@ -82,9 +97,10 @@ class BacktestEngine:
         # unchanged (leg list == position list).
         legs: list[float] = []
         for s in signals:
-            cost_r = self._cost_r(s)
+            cost_r = self._cost_r(s, intraday)
             if s.leg_pnls_r:
-                legs.extend(leg - cost_r for leg in s.leg_pnls_r)
+                share = cost_r / len(s.leg_pnls_r)  # one position, one round trip
+                legs.extend(leg - share for leg in s.leg_pnls_r)
             elif s.pnl_r is not None:
                 legs.append(s.pnl_r - cost_r)
         n = len(legs)
@@ -143,14 +159,15 @@ class BacktestEngine:
             short_trades=short_trades,
         )
 
-    def _cost_r(self, s: BacktestSignal) -> float:
+    def _cost_r(self, s: BacktestSignal, intraday: bool = False) -> float:
         """Round-trip cost of one signal expressed in R units (0 when disabled)."""
-        if self._cost_pct <= 0.0 or not s.entry_price:
+        pct = default_cost_pct(intraday) if self._cost_pct is None else self._cost_pct
+        if pct <= 0.0 or not s.entry_price:
             return 0.0
         risk_pct = abs(s.entry_price - s.sl) / s.entry_price
         if risk_pct <= 1e-6:
             return 1.0  # degenerate stop: cap the cost at a full R
-        return min(self._cost_pct / 100.0 / risk_pct, 1.0)
+        return min(pct / 100.0 / risk_pct, 1.0)
 
     @staticmethod
     def _max_drawdown(pnl_r: list[float]) -> float:

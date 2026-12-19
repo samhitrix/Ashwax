@@ -3,6 +3,7 @@ import { AlertCircle, X } from 'lucide-react';
 import { useTradingStore } from '../store/tradingStore';
 import type { ToastItem } from '../store/tradingStore';
 import { cn } from '../utils/cn';
+import { AlertBody } from './AlertBody';
 
 const AUTO_DISMISS_MS = 8000;
 
@@ -42,6 +43,9 @@ function ToastCard({ toast }: { toast: ToastItem }) {
         toast.tier === 'EMERGENCY' && 'animate-pulse')}>
         <AlertCircle className="w-4 h-4" />
       </div>
+      {toast.alert ? (
+        <AlertBody alert={toast.alert} badge={style.badge} />
+      ) : (
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 mb-0.5">
           <span className={cn('text-xs font-semibold px-2 py-0.5 rounded-full', style.badge)}>
@@ -51,6 +55,7 @@ function ToastCard({ toast }: { toast: ToastItem }) {
         </div>
         <p className="text-sm text-gray-200 break-words">{toast.message}</p>
       </div>
+      )}
       <button
         onClick={(e) => {
           e.stopPropagation();

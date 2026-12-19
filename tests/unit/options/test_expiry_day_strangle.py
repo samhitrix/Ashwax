@@ -131,11 +131,16 @@ def test_the_real_config_file_loads_as_the_frozen_strangle() -> None:
         expiry_only=True,
     )
     assert raw["structure"] == "strangle"
-    assert (cfg.ce_offset, cfg.pe_offset, cfg.sl_pct_ce, cfg.sl_pct_pe) == (100, -100, 60, 50)
-    assert (cfg.wing_points, cfg.lots) == (0, 1)
-    assert cfg.entry_time.strftime("%H:%M") == "10:00"
-    # exit_time is the operator's own setting: only its validity is pinned.
-    assert cfg.entry_time < cfg.exit_time < sessions.regular_close("nse_fo")
+    # Offsets, SL %, entry/exit time and lots are the operator's knobs (ATM / SL 40 / 11:00 / 5 lots set
+    # deliberately, confirmed earlier): only their validity is pinned, like the SENSEX straddle block.
+    assert cfg.ce_offset >= 0 >= cfg.pe_offset  # CE at or above ATM, PE at or below
+    assert 0 < cfg.sl_pct_ce <= 500 and 0 < cfg.sl_pct_pe <= 500
+    assert cfg.wing_points == 0 and cfg.lots >= 1
+    # The expiring weekly stops trading at expiring_contract_close (15:30 earlier
+    # than the F&O close: an exit at/after it never fills and the legs settle at expiry.
+    cutoff = sessions.expiring_contract_close("nse_fo")
+    assert cfg.entry_time < cfg.exit_time < cutoff
+    assert sessions.hhmm(raw["exit_by"]) < cutoff
 
 
 def test_strategy_type_constants_agree() -> None:

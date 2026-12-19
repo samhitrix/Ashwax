@@ -3,7 +3,7 @@
 Shared by llm_intraday_journal and llm_swing_journal. Reads BOTH paper_trades and
 trades and tags each row with its mode: an agent that executes live used to read
 paper_trades only, so its prompt showed stale paper results and never its real
-fills. R uses the same formula as
+fills . R uses the same formula as
 orchestrator._fetch_closed_trades_from_db (risk over the ORIGINAL size, incl. partials).
 Prompt context only — never read by any CRM gate.
 """

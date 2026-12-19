@@ -92,6 +92,23 @@ def regular_close(market: str = "nse_equity") -> time:
     return hhmm(market_config(market)["regular_session"]["close"])
 
 
+def expiring_contract_close(market: str = "nse_fo") -> time:
+    """Last trading minute for a contract expiring today (NSE index F&O: 15:30 from
+    earlier, while later expiries trade to regular_close). Markets without the key
+    have no earlier expiry-day cutoff, so their regular close applies."""
+    cfg = market_config(market)
+    return hhmm(cfg.get("expiring_contract_close", cfg["regular_session"]["close"]))
+
+
+def pre_open(market: str = "nse_equity") -> tuple[time, time]:
+    """(pre-open start, order-entry close). Display only — no order logic uses it."""
+    try:
+        cfg = market_config(market)["pre_open"]
+        return hhmm(cfg["start"]), hhmm(cfg["order_close"])
+    except (KeyError, ValueError, TypeError) as exc:
+        raise MarketHoursConfigError(f"invalid/missing {market}.pre_open: {exc!r}") from exc
+
+
 def amo_open(market: str = "nse_equity") -> time:
     return hhmm(market_config(market)["amo"]["open"])
 

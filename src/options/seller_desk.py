@@ -38,19 +38,26 @@ not fabricated precision.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
+import re
 import time
 import uuid
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any, cast
 from zoneinfo import ZoneInfo
 
 from asyncpg.exceptions import UniqueViolationError
 
+from src.infrastructure import alert_display
 from src.notifications import EventKind, notify
 from src.notifications.events import Segment
+from src.options import desk_book_levels as _desk_levels
+from src.options import exchange_stop as _xstop
+from src.options import giveback_shadow as _giveback
+from src.options import options_kill_switch as _kill_switch
 from src.options import seller_settings as _seller_settings
 from src.options.adjustment_engine import estimate_adjustment_cost, evaluate_adjustment
 from src.options.ev_calibration_gate import calibrated_ev_inputs, ev_calibration_mode
@@ -72,7 +79,7 @@ from src.options.greeks_monitor import (
 )
 from src.options.margin_monitor import evaluate_position_margin, new_entries_blocked
 from src.options.options_autopsy import run_autopsy
-from src.options.paper_slippage import paper_close_price
+from src.options.paper_slippage import adverse_slippage, paper_close_price
 from src.options.portfolio_loss_monitor import circuit_breaker_check
 from src.options.position_manager import (
     ManagementAction,
@@ -83,7 +90,12 @@ from src.options.position_manager import evaluate_position as pm_evaluate_positi
 from src.options.position_sizer import size_position
 from src.options.rom_tracker import rom_gate
 from src.options.seller_crm_adapter import build_seller_crm_signal
-from src.options.short_premium import SHORT_PREMIUM_TYPES, is_strangle_position
+from src.options.short_premium import (
+    DESIGNED_LOSS_CAP_BUFFER,
+    SHORT_PREMIUM_TYPES,
+    is_strangle_position,
+)
+from src.options.trend_call_buyer import BUYER_TYPE
 from src.options.strategy_selector import (
     StrategySelector,
     calibrated_pop,
@@ -111,6 +123,71 @@ if TYPE_CHECKING:
     from src.options.options_leg_executor import OptionsLegExecutor
 
 _LOG = logging.getLogger("options.seller_desk")
+
+# Why-no-trade capture: every refusal inside one run_cycle is already logged with one of
+# these markers; a handler collects them for the cycle in progress, so the reason reaches the DB / Options
+# tab without touching each of the ~15 refusal sites.
+_REFUSAL_MARKERS = (
+    "no_trade_reason",
+    "entries_blocked",
+    "already_open",
+    "pre_entry_blocked",
+    "selling_blocked",
+    "no_executor_for_mode",
+    "crm_unavailable",
+    "seller_desk_crm_",
+    "seller_desk_execution",
+    "seller_desk_margin_",
+    "g9_no_verdict",
+)
+_CYCLE_REASONS: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "seller_desk_cycle_reasons", default=None
+)
+
+
+class _RefusalCapture(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        sink = _CYCLE_REASONS.get()
+        if sink is None or record.levelno < logging.INFO:
+            return
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001 -- capture must never break logging
+            return
+        if any(m in msg for m in _REFUSAL_MARKERS):
+            sink.append(msg)
+
+
+_LOG.addHandler(_RefusalCapture())
+NO_TRADE_ALERT_MINUTES = 60
+_OUT_OF_BAND = re.compile(
+    r"reason=expiry_out_of_band .*nearest_expiry_dte=(-?\d+) band=\((\d+),(\d+)\)"
+)
+
+
+def expiry_window_wait(reasons: list[str], today: date) -> str | None:
+    """A cycle whose ONLY refusals are expiry_out_of_band is a scheduled wait, not a refusal.
+
+    BANKNIFTY has monthly expiries only, so in low-IV mode (10-18 DTE band) it has no expiry in the band for
+    most of the month (operator: "refused 69x" every day read like a fault). Returns a plain
+    "waiting: ... opens ~<date>" line, or None when any other refusal is present.
+    """
+    found = [m for m in (_OUT_OF_BAND.search(r) for r in reasons) if m is not None]
+    if not reasons or len(found) != len(reasons):
+        return None
+    opens: list[tuple[date, int, int, int]] = []
+    for m in found:
+        dte_now, lo, hi = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        day = today + timedelta(days=max(dte_now - hi, 0))
+        while day.weekday() >= 5:
+            day += timedelta(days=1)
+        opens.append((day, dte_now, lo, hi))
+    day, dte_now, lo, hi = min(opens)
+    return (
+        f"waiting: no expiry in the {lo}-{hi} day window (nearest is {dte_now} days away), "
+        f"opens ~{day:%d %b}"
+    )
+
 
 # Directional side of each vertical. Every index in the universe (NIFTY/BANKNIFTY) moves
 # together (~0.9), so two same-side spreads are one bet counted twice.
@@ -145,6 +222,17 @@ def _signed_qty(leg: OptionLeg) -> int:
     return leg.quantity if leg.direction == "BUY" else -leg.quantity
 
 
+def _exit_lots(held: int, others: int, leg: OptionLeg) -> int | None:
+    """Lots an exit of ``leg`` must send: the broker's quantity ``held`` (its instrument and product)
+    less what our other legs account for. None = not safe to tell: broker flat or the opposite way,
+    not whole lots, or short of the record while another of our legs shares the instrument."""
+    signed = _signed_qty(leg)
+    mine = held - others
+    if mine * signed <= 0 or abs(mine) % leg.lot_size or (abs(mine) < abs(signed) and others):
+        return None
+    return abs(mine) // leg.lot_size
+
+
 async def _last_price(executor: Any, tradingsymbol: str) -> float | None:
     """Best-effort LTP for booking an exit estimate; None when it cannot be read."""
     fn = getattr(executor, "last_price", None)
@@ -162,12 +250,39 @@ EXPIRY_DAY_TYPE = "options_expiry_day"
 _SINGLE_SIDED_TYPES = frozenset({"bull_put_spread", "bear_call_spread"})
 # Hosted strategies that hold their own slot: the DB duplicate-reconciler must never
 # delete their rows (a 4th NIFTY row would otherwise be hard-deleted as a "duplicate").
-HOSTED_STRATEGY_TYPES: frozenset[str] = frozenset({EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES})
+# The paper trend call buyer (src/options/trend_call_buyer.py) is intraday and holds its own slot too.
+HOSTED_STRATEGY_TYPES: frozenset[str] = frozenset({EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES, BUYER_TYPE})
+# Hypothesis AA (config options_settings.json nifty_weekly_iron_condor): positional weekly iron condor held
+# overnight to the NEXT weekly expiry. Its own slot like the hosted strategies above (outside the desk's
+# shared-risk ceiling), but a CARRY position (NOT in HOSTED_STRATEGY_TYPES), so the gap stress sees it.
+WEEKLY_CONDOR_TYPE = "nifty_weekly_iron_condor"
 # Desk-hosted strategies that carry their OWN paper/live mode (registry execution_mode).
-HOSTED_OWN_MODE_TYPES = frozenset({EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES})
+HOSTED_OWN_MODE_TYPES = frozenset({EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES, WEEKLY_CONDOR_TYPE, BUYER_TYPE})
+# Strategies with their own slot: never a desk "duplicate", never counted in the desk's own slots.
+OWN_SLOT_TYPES = frozenset({*HOSTED_STRATEGY_TYPES, WEEKLY_CONDOR_TYPE})
+
+
+def is_same_day_position(pos: OpenPosition) -> bool:
+    """True for a position that is flat by today's close (intraday engine strategies, the expiry-day
+    structure, or every leg on the INTRADAY/MIS product). Its risk is held by its stops and the daily-loss
+    caps; the overnight controls (Greeks budget, gap stress) measure CARRY positions only
+    (the design notes)."""
+    if pos.strategy_type in HOSTED_STRATEGY_TYPES:
+        return True
+    legs = [*pos.income_legs, *pos.protection_legs]
+    return bool(legs) and all(
+        str(getattr(lg, "product", "")).upper() in ("INTRADAY", "MIS") for lg in legs
+    )
+
+
 # The desk's OWN structures (bull_put_spread, iron_condor, ...) all trade under this one
 # registry entry -- matches seller_crm_adapter.build_seller_crm_signal's own default.
 DESK_OWN_STRATEGY_NAME = "options_seller_desk_v3"
+
+# Operator rule earlier: every options strategy trades >= 2 lots -- one lot never covers the fixed
+# per-order costs live. A risk-sized structure that fits fewer lots is SKIPPED, never sized up past its
+# risk budget. (The short-premium strategies set their fixed lots in config, already >= 2.)
+MIN_LOTS = 2
 
 
 def _registry_strategy_for(structure_type: str) -> str:
@@ -176,6 +291,18 @@ def _registry_strategy_for(structure_type: str) -> str:
     per-strategy daily-loss kill operates on. Every desk-own structure type shares one
     registry entry; the hosted strategies (B, F) are already registry-named 1:1."""
     return structure_type if structure_type in HOSTED_OWN_MODE_TYPES else DESK_OWN_STRATEGY_NAME
+
+
+def _alert_strategy_name(structure_type: str) -> str:
+    """Strategy shown at the top of an options Telegram alert: the registry name, plus the
+    structure when the desk hosts several under one name ("options_seller_desk_v3 · iron_condor")."""
+    registry = _registry_strategy_for(structure_type)
+    return registry if registry == structure_type else f"{registry} · {structure_type}"
+
+
+def _alert_leg_name(underlying: str, expiry: date, strike: float, instrument_type: str) -> str:
+    """Full contract name for alerts, same as the dashboard: "SENSEX 03DEC 83900 PE"."""
+    return f"{underlying.split(':')[-1]} {expiry.strftime('%d%b').upper()} {strike:g} {instrument_type}"
 
 
 _VERTICAL_OR_WINGED = frozenset(
@@ -238,6 +365,8 @@ class OpenPosition:
     # can safely be sent: "partial_close" (resolved automatically each sweep, see
     # _resolve_held_positions) | "expired_live_row" (contract already settled by the exchange).
     hold_reason: str | None = None
+    # Defined max loss in rupees (options_positions.max_loss): what the shared-risk ceiling counts.
+    max_loss: float = 0.0
 
     @property
     def hold(self) -> bool:
@@ -355,6 +484,54 @@ def build_expiry_butterfly(
     return full[:2], full[2:]
 
 
+def build_pct_condor(
+    chain: OptionChain, lots: int, *, distance_pct: float, wing_points: float
+) -> tuple[list[OptionLeg], list[OptionLeg]] | None:
+    """Hypothesis AA: short CE / PE at the strikes nearest spot x (1 +/- distance_pct/100), long wings exactly
+    ``wing_points`` beyond each short. Both shorts must be out of the money and all four legs liquid; never a
+    substituted strike."""
+    calls = [r for r in chain.strikes if r.call is not None]
+    puts = [r for r in chain.strikes if r.put is not None]
+    if not calls or not puts:
+        return None
+    sc = min(calls, key=lambda r: abs(r.strike - chain.spot * (1 + distance_pct / 100.0)))
+    sp = min(puts, key=lambda r: abs(r.strike - chain.spot * (1 - distance_pct / 100.0)))
+    if sc.strike <= chain.spot or sp.strike >= chain.spot:
+        return None
+    by_strike = {r.strike: r for r in chain.strikes}
+    wc, wp = by_strike.get(sc.strike + wing_points), by_strike.get(sp.strike - wing_points)
+    if wc is None or wp is None:
+        return None
+    if not (
+        row_is_liquid(sc, "CE")
+        and row_is_liquid(sp, "PE")
+        and row_is_liquid(wc, "CE")
+        and row_is_liquid(wp, "PE")
+    ):
+        return None
+    legs = [
+        leg_from_chain_row(wp, "PE", "BUY", lots, chain.lot_size),
+        leg_from_chain_row(wc, "CE", "BUY", lots, chain.lot_size),
+        leg_from_chain_row(sp, "PE", "SELL", lots, chain.lot_size),
+        leg_from_chain_row(sc, "CE", "SELL", lots, chain.lot_size),
+    ]
+    if any(leg is None for leg in legs):
+        return None
+    full = cast("list[OptionLeg]", legs)
+    return full[:2], full[2:]
+
+
+def _apply_paper_entry_slippage(legs: list[OptionLeg]) -> None:
+    """Paper entry fills booked like a live market order: a SELL gets paper_slippage less, a BUY pays it
+    more (no real fill exists in paper to correct the price later)."""
+    for leg in legs:
+        slip = adverse_slippage(leg.premium, stop=False)
+        if leg.direction == "SELL":
+            leg.premium = max(leg.premium - slip, 0.05)
+        else:
+            leg.premium = leg.premium + slip
+
+
 def model_credit_points(
     protection_legs: list[OptionLeg],
     income_legs: list[OptionLeg],
@@ -427,9 +604,14 @@ async def evaluate_and_size(
     executor: OptionsLegExecutor,
     ivr: float | None = None,
     full_risk_per_trade_pct: float | None = None,
+    min_lots: int | None = None,
+    notes: list[str] | None = None,
 ) -> tuple[list[OptionLeg], list[OptionLeg], int] | None:
     """Build a 1-lot trial, compute real EV/ROM/Greeks, then size it. Returns
     the final (protection_legs, income_legs, lots), or None on any gate fail.
+
+    ``min_lots`` -- the smallest lot count accepted (MIN_LOTS, or 1 when the mode's
+    ``min_lots_one_lot_fallback`` is on; see SellerDesk._min_lots_for).
 
     ``full_risk_per_trade_pct`` -- see position_sizer.size_position()'s own
     docstring: when ``risk_per_trade_pct`` has already been shrunk by a
@@ -470,28 +652,38 @@ async def evaluate_and_size(
     # limit -- so sizing rejected it every cycle and the desk never sold premium there
     #. When one lot would not fit even the unreduced budget, pull the protective
     # wing in (the short strike, which earns the premium, keeps its delta).
+    # earlier: first try a width at which MIN_LOTS lots fit the (possibly IVR-reduced) budget -- the
+    # desk refused NIFTY all day because one lot fitted but two did not; only if no such width can be
+    # built, fall back to the old one-lot-at-full-budget width.
     width_cap: float | None = None
     _full_budget = options_capital * (full_risk_per_trade_pct or risk_per_trade_pct) / 100.0
-    if strategy_type in _WIDTH_CAPPED_TYPES and max_loss_1lot > _full_budget:
+    _min_lot_cap = options_capital * risk_per_trade_pct / 100.0 / MIN_LOTS
+    narrowed = None
+    if strategy_type in _WIDTH_CAPPED_TYPES and max_loss_1lot > _min_lot_cap:
+        narrowed = build_structure(strategy_type, chain, 1, ivr=ivr, max_loss_per_lot=_min_lot_cap)
+        if narrowed is not None:
+            width_cap = _min_lot_cap
+    if narrowed is None and strategy_type in _WIDTH_CAPPED_TYPES and max_loss_1lot > _full_budget:
         narrowed = build_structure(strategy_type, chain, 1, ivr=ivr, max_loss_per_lot=_full_budget)
         if narrowed is not None:
-            trial_protection, trial_income = narrowed
             width_cap = _full_budget
-            _wide_loss = max_loss_1lot
-            max_loss_1lot, max_profit_1lot, net_premium_1lot, direction = estimate_economics(
-                strategy_type, trial_protection, trial_income, lot_size, 1
-            )
-            _LOG.info(
-                "seller_desk_width_narrowed strategy=%s underlying=%s max_loss_1lot %.0f -> %.0f "
-                "(budget %.0f) short=%.0f long=%.0f",
-                strategy_type,
-                getattr(chain, "underlying", "?"),
-                _wide_loss,
-                max_loss_1lot,
-                _full_budget,
-                trial_income[0].strike,
-                trial_protection[0].strike,
-            )
+    if narrowed is not None and width_cap is not None:
+        trial_protection, trial_income = narrowed
+        _wide_loss = max_loss_1lot
+        max_loss_1lot, max_profit_1lot, net_premium_1lot, direction = estimate_economics(
+            strategy_type, trial_protection, trial_income, lot_size, 1
+        )
+        _LOG.info(
+            "seller_desk_width_narrowed strategy=%s underlying=%s max_loss_1lot %.0f -> %.0f "
+            "(budget %.0f) short=%.0f long=%.0f",
+            strategy_type,
+            getattr(chain, "underlying", "?"),
+            _wide_loss,
+            max_loss_1lot,
+            width_cap,
+            trial_income[0].strike,
+            trial_protection[0].strike,
+        )
     if max_loss_1lot <= 0.0:
         _LOG.info(
             "seller_desk_no_trade_reason strategy=%s reason=degenerate_structure "
@@ -592,7 +784,7 @@ async def evaluate_and_size(
         margin_safety_pct=margin_safety_pct,
         full_risk_per_trade_pct=full_risk_per_trade_pct,
     )
-    if sizing.rejected or sizing.lots < 1:
+    if sizing.rejected or sizing.lots < (MIN_LOTS if min_lots is None else min_lots):
         _LOG.info(
             "seller_desk_no_trade_reason strategy=%s reason=sizing_rejected detail=%s lots=%d "
             "max_loss_1lot=%.2f risk_budget=%.2f (capital=%.0f x risk_pct=%.3f)",
@@ -623,10 +815,35 @@ async def evaluate_and_size(
         ev,
         pop,
     )
+    if notes is not None:  # reported by run_cycle once the order outcome is known
+        if width_cap is not None:
+            notes.append(f"wing narrowed to fit budget (1-lot max loss now Rs{max_loss_1lot:,.0f})")
+        if sizing.lots < MIN_LOTS:
+            notes.append(f"1-lot fallback ({MIN_LOTS} lots did not fit the risk budget)")
     return final[0], final[1], sizing.lots
 
 
 _TWO_EXPIRY_TYPES = frozenset({"calendar_spread", "diagonal_spread"})
+
+
+def _open_max_loss(pos: OpenPosition) -> float:
+    """What this open structure can lose. Unknown (no stored max_loss) falls back to the broker
+    margin, which overstates it -- never counted as zero. A rolled structure may now be wider than
+    at entry, so the larger of the entry figure and the current legs' figure counts."""
+    loss = pos.max_loss if pos.max_loss > 0 else pos.entry_margin
+    legs = pos.income_legs or pos.protection_legs
+    if pos.adjustments_made and legs:
+        loss = max(
+            loss,
+            estimate_economics(
+                pos.strategy_type,
+                pos.protection_legs,
+                pos.income_legs,
+                legs[0].lot_size,
+                legs[0].lots,
+            )[0],
+        )
+    return loss
 
 
 def _opt_float(value: object) -> float | None:
@@ -688,6 +905,7 @@ async def evaluate_and_size_two_expiry(
     greeks_budget: GreeksBudget,
     directional_bias: float | None,
     executor: OptionsLegExecutor,
+    min_lots: int | None = None,
 ) -> tuple[list[OptionLeg], list[OptionLeg], int] | None:
     """calendar_spread / diagonal_spread counterpart to evaluate_and_size().
     Kept fully separate from the single-chain path — no shared mutable state,
@@ -760,7 +978,7 @@ async def evaluate_and_size_two_expiry(
         greeks_budget=greeks_budget,
         margin_safety_pct=margin_safety_pct,
     )
-    if sizing.rejected or sizing.lots < 1:
+    if sizing.rejected or sizing.lots < (MIN_LOTS if min_lots is None else min_lots):
         return None
 
     final = build_two_expiry_structure(
@@ -840,6 +1058,8 @@ class SellerDesk:
         )
         self._enabled_strategy_types = configured & implemented_strategy_types()
         self.positions: dict[str, OpenPosition] = {}
+        # underlying -> (strategy, lots, size notes) of the candidate this cycle is trying to open.
+        self._sized: dict[str, tuple[str, int, list[str]]] = {}
         # Serialises "check for a duplicate -> place orders -> register position" so two entries
         # for the same structure can never interleave (earlier duplicate bull_put_spread).
         self._entry_lock = asyncio.Lock()
@@ -894,6 +1114,12 @@ class SellerDesk:
         self._short_premium2_attempts: dict[date, int] = {}
         self._short_premium2_missed_day: date | None = None
         self._short_premium2_entered_day: date | None = None
+        self._sensex_straddle_attempts: dict[date, int] = {}
+        self._sensex_straddle_missed_day: date | None = None
+        self._sensex_straddle_entered_day: date | None = None
+        self._nifty_straddle_attempts: dict[date, int] = {}
+        self._nifty_straddle_missed_day: date | None = None
+        self._nifty_straddle_entered_day: date | None = None
         self._expiry_strangle_attempts: dict[date, int] = {}
         self._expiry_strangle_missed_day: date | None = None
         self._expiry_strangle_entered_day: date | None = None
@@ -1069,16 +1295,29 @@ class SellerDesk:
         committed = sum(p.entry_margin for p in self.positions.values() if self._pos_is_paper(p))
         return max(0.0, self._options_capital - committed)
 
-    def portfolio_greeks(self, is_paper: bool | None = None) -> PortfolioGreeks:
+    @staticmethod
+    def _min_lots_for(is_paper: bool) -> int:
+        """Smallest NRML desk entry for this mode: MIN_LOTS, or 1 when
+        ``portfolio_risk.min_lots_one_lot_fallback.<paper|live>`` is true (operator decision)."""
+        fallback = _seller_settings.portfolio_risk().get("min_lots_one_lot_fallback") or {}
+        return 1 if bool(fallback.get("paper" if is_paper else "live", False)) else MIN_LOTS
+
+    def portfolio_greeks(
+        self, is_paper: bool | None = None, *, include_same_day: bool = False
+    ) -> PortfolioGreeks:
         """Sum of every open position's entry-time Greeks (per-lot x lots), on the
         RUPEE scale the budgets use (delta x spot/100, gamma x spot^2/100) —
         used as `current` in the pre-trade Greeks budget check. Entry-time,
         not live: positions don't retain refreshed per-leg Greeks. Each position
         is scaled by its own underlying's latest spot. ``is_paper`` = only that mode's
-        book (a candidate's budget never counts the other mode's positions)."""
+        book (a candidate's budget never counts the other mode's positions). Same-day positions
+        (``is_same_day_position``) are left out unless ``include_same_day``: the budget is an
+        overnight/carry limit."""
         total = PortfolioGreeks()
         for pos in self.positions.values():
             if is_paper is not None and self._pos_is_paper(pos) != is_paper:
+                continue
+            if not include_same_day and is_same_day_position(pos):
                 continue
             rs = to_rupees(self._native_greeks(pos), self._spot_for(pos))
             total.net_delta += rs.net_delta
@@ -1142,6 +1381,7 @@ class SellerDesk:
                 income_legs=[OptionLeg(**leg) for leg in legs.get("income", [])],
                 entry_premium=net_credit,
                 entry_margin=float(raw_entry_margin) if raw_entry_margin is not None else 0.0,  # type: ignore[arg-type]
+                max_loss=_opt_float(row.get("max_loss")) or 0.0,
                 expiry=cast("date", row["expiry"]),
                 entered_at=cast("datetime", row["opened_at"]),
                 adjustments_made=int(row.get("adjustments_count", 0) or 0),  # type: ignore[call-overload]
@@ -1181,10 +1421,24 @@ class SellerDesk:
             self._realized_day = today
         except Exception as exc:  # noqa: BLE001 — breaker seed is best-effort
             _LOG.warning("seller_desk_realized_seed_failed err=%s", exc)
+            from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+            operator_alerts.raise_alert(
+                f"Seller desk could not load today's realised P&L for the desk-wide daily-loss breaker -- it starts "
+                f"from 0 after this restart (losses booked earlier today are not counted). err={exc}",
+                source="seller_desk_realized_seed_failed",
+            )
         try:
             await self._seed_strategy_daily_loss(today)
         except Exception as exc:  # noqa: BLE001 — breaker seed is best-effort
             _LOG.warning("seller_desk_strategy_realized_seed_failed err=%s", exc)
+            from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+            operator_alerts.raise_alert(
+                f"Seller desk could not load today's realised P&L for the per-strategy daily-loss caps -- it starts "
+                f"from 0 after this restart (losses booked earlier today are not counted). err={exc}",
+                source="seller_desk_strategy_realized_seed_failed",
+            )
         if rows:
             _LOG.info("seller_desk_positions_restored count=%d", len(rows))
         return len(rows)
@@ -1254,7 +1508,7 @@ class SellerDesk:
         deleted_ids = await self._repo.delete_duplicate_open_positions(
             is_paper=self._is_paper,
             keep_per_underlying=max(1, _seller_settings.max_strategies_per_index()),
-            exclude_strategy_types=sorted(HOSTED_STRATEGY_TYPES),
+            exclude_strategy_types=sorted(OWN_SLOT_TYPES),
             # A held row is a real position awaiting the operator: it never counts towards the
             # allowance (it must not make a newer row a "duplicate") and is never deleted.
             exclude_position_ids=sorted(self.held_positions),
@@ -1270,7 +1524,114 @@ class SellerDesk:
             )
         return len(deleted_ids)
 
-    async def run_cycle(
+    async def run_cycle(self, underlying: str, **kwargs: Any) -> OpenPosition | None:
+        """One decision cycle for one underlying (see ``_run_cycle_inner``), plus the why-no-trade record:
+        the refusals logged during the cycle are captured and the outcome is upserted to
+        options_desk_status (migration 096) for the Options tab; a whole hour of refusals since the
+        first one, with no entry, raises one Alerts-tab + Telegram message per day."""
+        token = _CYCLE_REASONS.set([])
+        opened: OpenPosition | None = None
+        try:
+            opened = await self._run_cycle_inner(underlying, **kwargs)
+        finally:
+            reasons = _CYCLE_REASONS.get() or []
+            _CYCLE_REASONS.reset(token)
+            try:
+                self._report_sizing(underlying, opened, reasons)
+                await self._record_cycle_outcome(underlying, opened, reasons, kwargs.get("now"))
+            except Exception as exc:  # noqa: BLE001 -- status recording must never affect trading
+                _LOG.warning(
+                    "seller_desk_status_record_failed underlying=%s err=%s", underlying, exc
+                )
+        return opened
+
+    def _report_sizing(
+        self, underlying: str, opened: OpenPosition | None, reasons: list[str]
+    ) -> None:
+        """The size-adjust alert, sent only once the outcome is known: "sized N lots" used to go out
+        even when a later gate refused the order (operator decision)."""
+        sized = self._sized.pop(underlying, None)
+        if sized is None or not sized[2]:
+            return
+        from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+        strategy_type, lots, notes = sized
+        und = underlying.split(":")[-1]
+        head = f"Seller desk {und} {strategy_type}: "
+        if opened is not None:
+            text = f"{head}entered {lots} lot(s) -- " + "; ".join(notes)
+            source = f"seller_desk_size_adjust:{und}:{strategy_type}"
+        else:
+            reason = reasons[-1] if reasons else "see the log"
+            text = f"{head}not entered -- {reason[:300]}"
+            source = f"seller_desk_not_entered:{und}:{strategy_type}"
+        operator_alerts.raise_alert(
+            text,
+            source=source,
+            tier="INFO",
+            dedupe_seconds=6 * 3600,
+            push=False,
+            display=alert_display.for_desk_text(text, alert_display.mode_of(self._is_paper)),
+        )
+
+    async def _record_cycle_outcome(
+        self,
+        underlying: str,
+        opened: OpenPosition | None,
+        reasons: list[str],
+        now: datetime | None,
+    ) -> None:
+        now = now or datetime.now(_IST)
+        day = now.astimezone(_IST).date()
+        book = "paper" if self._is_paper else "live"
+        store: dict[tuple[str, str], dict[str, Any]] = self.__dict__.setdefault("_desk_status", {})
+        st = store.get((underlying, book))
+        if st is None or st.get("day") != day:
+            st = {
+                "day": day,
+                "refused_cycles": 0,
+                "first_refused_at": None,
+                "last_reason": None,
+                "last_at": None,
+                "last_entry_at": None,
+                "alerted": False,
+            }
+            store[(underlying, book)] = st
+        st["last_at"] = now
+        if opened is not None:
+            st.update(last_entry_at=now, first_refused_at=None, last_reason="entered")
+        else:
+            reason = reasons[-1] if reasons else "no candidate qualified"
+            waiting = expiry_window_wait(reasons, day)
+            st["last_reason"] = (waiting or reason)[:500]
+            # an underlying that already holds its structure is not a refused free slot, one waiting for an
+            # expiry to enter its DTE band is not refused either, and an operator kill-switch pause has its own
+            # banner (no count, no alert for any of them)
+            paused = bool(reasons) and all(_kill_switch.KILL_REASON in r for r in reasons)
+            if waiting is None and not paused and not any("already_open" in r for r in reasons):
+                st["refused_cycles"] += 1
+                st["first_refused_at"] = st["first_refused_at"] or now
+                waited = (now - st["first_refused_at"]).total_seconds() / 60.0
+                if waited >= NO_TRADE_ALERT_MINUTES and not st["alerted"]:
+                    from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+                    text = (
+                        f"Seller desk ({book}) {underlying}: no entry for {waited:.0f} min, "
+                        f"{st['refused_cycles']} cycles refused today. Last reason: {st['last_reason'][:300]}"
+                    )
+                    st["alerted"] = operator_alerts.raise_alert(
+                        text,
+                        display=alert_display.for_desk_text(text, book.upper()),
+                        source=f"seller_desk_no_trade_day:{underlying}:{book}:{day}",
+                        tier="WARNING",
+                        dedupe_seconds=86400,
+                        push_title="SELLER DESK",
+                    )
+        repo = getattr(self, "_repo", None)
+        if repo is not None and hasattr(repo, "save_desk_status"):
+            await repo.save_desk_status(day, underlying, book, st)
+
+    async def _run_cycle_inner(
         self,
         underlying: str,
         *,
@@ -1354,13 +1715,13 @@ class SellerDesk:
             1
             for p in self.positions.values()
             if p.underlying == underlying
-            and p.strategy_type != EXPIRY_DAY_TYPE
+            and p.strategy_type not in (EXPIRY_DAY_TYPE, WEEKLY_CONDOR_TYPE)
             and self._pos_is_paper(p) == self._is_paper  # slots are per mode
         ) + sum(
             1
             for p in self.held_positions.values()
             if p.underlying == underlying
-            and p.strategy_type != EXPIRY_DAY_TYPE
+            and p.strategy_type not in (EXPIRY_DAY_TYPE, WEEKLY_CONDOR_TYPE)
             and self._pos_is_paper(p) == self._is_paper
         )
         if _per_und > 0 and _open_here >= _per_und:
@@ -1427,6 +1788,7 @@ class SellerDesk:
         )
 
         best: tuple[str, list[OptionLeg], list[OptionLeg], int, OptionChain] | None = None
+        notes: list[str] = []
         best_score = float("-inf")
         for strategy_type in candidates:
             same_side = self._same_direction_open(strategy_type)
@@ -1485,6 +1847,7 @@ class SellerDesk:
                     greeks_budget=self._greeks_budget,
                     directional_bias=directional_bias,
                     executor=executor,
+                    min_lots=self._min_lots_for(self._is_paper),
                 )
                 if sized is None:
                     continue
@@ -1558,6 +1921,7 @@ class SellerDesk:
                     ivr if ivr is not None else float("nan"),
                     size_mult,
                 )
+            candidate_notes: list[str] = []
             sized = await evaluate_and_size(
                 strategy_type=strategy_type,
                 chain=strategy_chain,
@@ -1572,6 +1936,8 @@ class SellerDesk:
                 executor=executor,
                 ivr=ivr,
                 full_risk_per_trade_pct=_risk_pct,
+                min_lots=self._min_lots_for(self._is_paper),
+                notes=candidate_notes,
             )
             if sized is None:
                 continue
@@ -1583,6 +1949,7 @@ class SellerDesk:
             if score > best_score:
                 best_score = score
                 best = (strategy_type, protection_legs, income_legs, lots, strategy_chain)
+                notes = candidate_notes
 
         if best is None:
             _LOG.info("seller_desk_cycle_no_trade underlying=%s", underlying)
@@ -1596,10 +1963,30 @@ class SellerDesk:
         )
         _risk_blocked = self.shared_risk_ceiling_reason(max_loss, equity_key=_eq_key)
         if _risk_blocked is not None:
+            fit = self._lots_within_shared_risk(max_loss / lots, _eq_key)
+            if not self._min_lots_for(self._is_paper) <= fit < lots:
+                _LOG.info(
+                    "seller_desk_no_trade_reason strategy=%s reason=%s",
+                    strategy_type,
+                    _risk_blocked,
+                )
+                return None
+            notes.append(f"{lots}->{fit} lots to fit the shared risk room")
             _LOG.info(
-                "seller_desk_no_trade_reason strategy=%s reason=%s", strategy_type, _risk_blocked
+                "seller_desk_lots_fit strategy=%s underlying=%s lots=%d->%d detail=%s",
+                strategy_type,
+                underlying,
+                lots,
+                fit,
+                _risk_blocked,
             )
-            return None
+            protection_legs = [replace(g, lots=g.lots // lots * fit) for g in protection_legs]
+            income_legs = [replace(g, lots=g.lots // lots * fit) for g in income_legs]
+            lots = fit
+            max_loss, max_profit, net_premium, direction = estimate_economics(
+                strategy_type, protection_legs, income_legs, chain.lot_size, lots
+            )
+        self._sized[underlying] = (strategy_type, lots, notes)
         signal_id = f"SELLER-{uuid.uuid4().hex[:10].upper()}"
 
         if crm is None or crm_ctx is None:
@@ -1772,7 +2159,8 @@ class SellerDesk:
                     1
                     for p in self.positions.values()
                     if self._pos_is_paper(p) == mode_paper
-                    and p.strategy_type not in (EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES)
+                    and p.strategy_type
+                    not in (EXPIRY_DAY_TYPE, WEEKLY_CONDOR_TYPE, *SHORT_PREMIUM_TYPES, BUYER_TYPE)
                 )
         self._stamp_daily_loss(crm_ctx)
 
@@ -2043,7 +2431,12 @@ class SellerDesk:
         executor = self._executor_for(mode_paper, broker)
         exec_broker = None if mode_paper else self._live_broker_of(broker)
         _halt_key = self._equity_key(mode_paper, broker)
-        if _halt_key is not None and self._entries_halted_keys.get(_halt_key) == today:
+        if (
+            _halt_key is not None
+            and self._entries_halted_keys.get(_halt_key) == today
+            # The systematic short premium runs daily at MIN_LOTS (operator decision).
+            and strategy_type not in SHORT_PREMIUM_TYPES
+        ):
             _LOG.warning(
                 "seller_desk_entries_blocked underlying=%s strategy=%s reason="
                 "broker_daily_loss_halt key=%s",
@@ -2127,6 +2520,14 @@ class SellerDesk:
                 max_loss,
             )
             return None
+        if killed := _kill_switch.entries_blocked(bool(mode_paper), today):
+            _LOG.warning(
+                "seller_desk_entries_blocked underlying=%s strategy=%s reason=%s",
+                underlying,
+                strategy_type,
+                killed,
+            )
+            return None
         result = await executor.execute_structure(protection_legs, income_legs, signal_id)
         if self._repo is not None:  # every attempt, including the failed ones, is recorded
             try:
@@ -2147,21 +2548,44 @@ class SellerDesk:
             )  # strangle; the fly has wings
         ) and result.outcome == "PARTIAL_DEGRADED":
             # Both legs or nothing: a lone filled short leg is an unplanned directional position.
+            stuck = False
             for state in result.protection_legs + result.income_legs:
                 if state.filled:
-                    await executor.close_leg(state.leg, result.position_id)
-            _LOG.error(
-                "options_intraday_short_premium_partial_fill_flattened position=%s -- one leg did not fill, "
-                "the filled leg(s) were closed",
-                result.position_id,
-            )
-            return None
+                    try:
+                        await executor.close_leg(state.leg, result.position_id)
+                        state.filled = False
+                    except Exception as exc:  # noqa: BLE001 -- tracked below instead
+                        _LOG.critical(
+                            "seller_desk_partial_flatten_failed position=%s leg=%s err=%s -- the "
+                            "leg stays open and tracked",
+                            result.position_id,
+                            state.leg.tradingsymbol,
+                            exc,
+                        )
+                        stuck = True
+            if not stuck:
+                _LOG.error(
+                    "options_intraday_short_premium_partial_fill_flattened position=%s -- one leg "
+                    "did not fill, the filled leg(s) were closed",
+                    result.position_id,
+                )
+                return None
         if result.outcome not in ("ALL_FILLED", "PARTIAL_DEGRADED"):
             _LOG.warning(
                 "seller_desk_execution_failed underlying=%s outcome=%s", underlying, result.outcome
             )
             return None
 
+        if result.outcome == "PARTIAL_DEGRADED":
+            # Track only what filled: closing a leg that never did would OPEN a position.
+            unfilled = {
+                id(st.leg) for st in result.protection_legs + result.income_legs if not st.filled
+            }
+            protection_legs = [leg for leg in protection_legs if id(leg) not in unfilled]
+            income_legs = [leg for leg in income_legs if id(leg) not in unfilled]
+            filled_premium = _net_premium(protection_legs, income_legs)
+            max_loss += max(0.0, net_premium - filled_premium)  # less credit, more at risk
+            net_premium = filled_premium
         position = OpenPosition(
             position_id=result.position_id,
             underlying=underlying,
@@ -2171,6 +2595,7 @@ class SellerDesk:
             income_legs=income_legs,
             entry_premium=net_premium,
             entry_margin=margin_result.total_margin,
+            max_loss=max_loss,
             expiry=chain.expiry.date(),
             entered_at=now,
             entry_greeks=_per_lot_greeks(chain, protection_legs, income_legs, lots),
@@ -2222,8 +2647,17 @@ class SellerDesk:
                         await executor.close_leg(state.leg, result.position_id)
                 return None
             except Exception as exc:  # noqa: BLE001 — persistence is best-effort, never blocks a live position
-                _LOG.warning(
+                _LOG.critical(
                     "seller_desk_position_persist_failed id=%s err=%s", position.position_id, exc
+                )
+                from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+                operator_alerts.raise_alert(
+                    f"Options {position.position_id} {underlying} {strategy_type} is OPEN but was "
+                    f"NOT saved to the database ({exc}). It is managed until a restart, then "
+                    "lost: note its legs and check the broker.",
+                    source=f"options_position_not_saved:{position.position_id}",
+                    tier="CRITICAL",
                 )
         _LOG.info(
             "seller_desk_position_opened id=%s underlying=%s type=%s lots=%d premium=%.0f",
@@ -2383,7 +2817,7 @@ class SellerDesk:
             greeks_budget=budget,
             margin_safety_pct=self._margin_safety_pct,
         )
-        if sizing.rejected or sizing.lots < 1:
+        if sizing.rejected or sizing.lots < MIN_LOTS:
             _LOG.info("%s skipped reason=sizing_rejected detail=%s", tag, sizing.reason)
             return None
         lots = min(sizing.lots, int(cfg.get("max_lots", 1)))
@@ -2473,6 +2907,281 @@ class SellerDesk:
             broker=_route_broker,
         )
 
+    def _structure_risk_pct_for(self, name: str, key: str | None) -> float:
+        """risk_per_trade_pct of options_capital for registry strategy ``name``: its capital.json
+        max_structure_loss_per_strategy_overrides entry of the sizing equity, re-expressed as a % of
+        options_capital (as _risk_pct_for does); _risk_pct_for when it has no override."""
+        from src.risk.budget import get_budget  # noqa: PLC0415
+
+        opts = get_budget().options
+        if name not in dict(opts.max_structure_loss_per_strategy_overrides_pct):
+            return self._risk_pct_for(key)
+        equity = self._equity_for(key)
+        if equity <= 0 or self._options_capital <= 0:
+            return 0.0
+        return equity * opts.structure_loss_pct_for(name) / self._options_capital
+
+    async def run_weekly_iron_condor_cycle(
+        self,
+        underlying: str,
+        *,
+        today: date,
+        now: datetime,
+        available_margin: float,
+        regime: str,
+        vix: float | None,
+        crm: CentralRiskManager | None,
+        crm_ctx: CRMContext | None,
+    ) -> OpenPosition | None:
+        """Hypothesis AA -- NIFTY weekly positional iron condor (config nifty_weekly_iron_condor,
+        the design notes). Only on a weekly expiry day, inside the entry
+        window, once per target expiry (DB-checked): short CE/PE nearest spot x (1 +/- short_distance_pct),
+        long wings wing_points beyond, in the NEXT weekly expiry, held overnight to it. Sized by capital.json
+        max_structure_loss_per_strategy_overrides for its name. Shares the desk's controls (entry blocks,
+        event blackout, margin sizing, G9, CRM G0-G10, shared execution path) with two exceptions: its own
+        slot outside the desk's shared-risk ceiling (like the expiry fly), and the Greeks budget is skipped
+        when skip_greeks_budget (defined-risk wings). Exits: _manage_weekly_iron_condor."""
+        cfg = _seller_settings.weekly_iron_condor()
+        if not cfg.get("enabled", False):
+            return None
+        name = str(cfg.get("registry_name", WEEKLY_CONDOR_TYPE))
+        tag = f"weekly_condor underlying={underlying}"
+        if crm is None or crm_ctx is None:
+            _LOG.warning("%s skipped reason=crm_unavailable (fail-closed)", tag)
+            return None
+        start, end = (
+            datetime.strptime(x, "%H:%M").time()
+            for x in cfg.get("entry_window", ["15:05", "15:14"])
+        )
+        if not (start <= now.time() <= end):
+            return None
+        mode_paper = self.strategy_is_paper(name, crm_ctx)
+        if not mode_paper and self.live_route_rejection(name, crm_ctx):
+            return None
+        _route_broker = self.strategy_broker(name, mode_paper, crm_ctx)
+        executor = self._executor_for(mode_paper, _route_broker)
+        _eq_key = self._equity_key(mode_paper, _route_broker)
+        if executor is None:
+            _LOG.error(
+                "%s skipped reason=mode_not_wired mode=%s -- refusing",
+                tag,
+                "paper" if mode_paper else "live",
+            )
+            return None
+        if any(
+            p.strategy_type == WEEKLY_CONDOR_TYPE and self._pos_is_paper(p) == mode_paper
+            for p in self.positions.values()
+        ):
+            _LOG.info("%s skipped reason=already_open", tag)
+            return None
+        blocked_reason = self.entries_blocked_reason(today, available_margin, mode_paper)
+        if blocked_reason is not None:
+            _LOG.warning("%s skipped reason=entries_blocked detail=%s", tag, blocked_reason)
+            return None
+        _strat_halted = self.strategy_halted_reason(name, today, mode_paper)
+        if _strat_halted is not None:
+            _LOG.warning("%s skipped reason=%s", tag, _strat_halted)
+            return None
+        # Entry day = a weekly expiry: only then does a chain exist for today's own expiry.
+        if await self._chain_fetcher.fetch_for_expiry(underlying, today) is None:
+            _LOG.info("%s skipped reason=not_expiry_day", tag)
+            return None
+        # NEXT expiry: the nearest at least 1 calendar day out (today's is stamped 00:00, so it never
+        # qualifies after the open). Sanity-bounded to a weekly cycle.
+        chain = (await self._chain_fetcher.fetch_tier2(underlying, [1])).get(1)
+        if chain is None or not (today < chain.expiry.date() <= today + timedelta(days=10)):
+            _LOG.warning(
+                "%s skipped reason=next_expiry_unavailable got=%s",
+                tag,
+                chain.expiry.date() if chain is not None else None,
+            )
+            return None
+        expiry = chain.expiry.date()
+        if self._repo is not None and await self._repo.has_position_for_expiry(
+            strategy_type=WEEKLY_CONDOR_TYPE,
+            underlying=underlying,
+            expiry=expiry,
+            is_paper=mode_paper,
+        ):
+            _LOG.info("%s skipped reason=already_traded_this_expiry expiry=%s", tag, expiry)
+            return None
+        blackout = await self._event_calendar.selling_blocked(underlying, now)
+        if blackout.blocked:
+            _LOG.info("%s skipped reason=event_blackout detail=%s", tag, blackout.reason)
+            return None
+
+        dist = float(cfg.get("short_distance_pct", 2.5))
+        wing = float(cfg.get("wing_points", 400))
+        stop_mult = float(cfg.get("stop_value_multiple", 4.0))
+        built = build_pct_condor(chain, 1, distance_pct=dist, wing_points=wing)
+        if built is None:
+            _LOG.info("%s skipped reason=structure_build_failed (strikes/liquidity)", tag)
+            return None
+        prot1, inc1 = built
+        if mode_paper:
+            _apply_paper_entry_slippage(prot1 + inc1)
+        credit_1lot = _net_premium(prot1, inc1)
+        max_loss_1lot = wing * chain.lot_size - credit_1lot
+        if credit_1lot <= 0.0 or max_loss_1lot <= 0.0:
+            _LOG.info(
+                "%s skipped reason=degenerate_economics credit=%.0f max_loss=%.0f",
+                tag,
+                credit_1lot,
+                max_loss_1lot,
+            )
+            return None
+        budget = self._greeks_budget
+        if cfg.get("skip_greeks_budget", True):
+            budget = GreeksBudget(vega=1e15, delta=1e15, theta=1e15, gamma=1e15)
+        try:
+            margin_1lot = await executor.get_order_margin_for_structure(
+                prot1, inc1, f"{tag}-SIZING"
+            )
+        except Exception as exc:  # noqa: BLE001 — never size a trade on a fake number if this fails
+            _LOG.error("%s skipped reason=margin_fetch_failed detail=%s", tag, exc)
+            return None
+        if margin_1lot.total_margin <= 0.0 or margin_1lot.total_margin < max_loss_1lot:
+            _LOG.error(
+                "%s skipped reason=implausible_margin real=%.0f theoretical=%.0f -- refusing "
+                "rather than trusting a parsing bug",
+                tag,
+                margin_1lot.total_margin,
+                max_loss_1lot,
+            )
+            return None
+        risk_pct = self._structure_risk_pct_for(name, _eq_key)
+        sizing = size_position(
+            self._options_capital,
+            risk_pct,
+            max_loss_1lot,
+            margin_per_lot=margin_1lot.total_margin,
+            available_margin=available_margin,
+            current_greeks=self.portfolio_greeks(mode_paper),
+            per_lot_greeks=to_rupees(_per_lot_greeks(chain, prot1, inc1, 1), chain.spot),
+            greeks_budget=budget,
+            margin_safety_pct=self._margin_safety_pct,
+        )
+        if sizing.rejected or sizing.lots < MIN_LOTS:
+            _LOG.info(
+                "%s skipped reason=sizing_rejected lots=%d risk_pct_of_options_capital=%.2f "
+                "max_loss_1lot=%.0f margin_1lot=%.0f detail=%s",
+                tag,
+                sizing.lots,
+                risk_pct,
+                max_loss_1lot,
+                margin_1lot.total_margin,
+                sizing.reason,
+            )
+            return None
+        lots = min(sizing.lots, int(cfg.get("max_lots", 20)))
+        final = build_pct_condor(chain, lots, distance_pct=dist, wing_points=wing)
+        if final is None:
+            _LOG.info("%s skipped reason=final_structure_build_failed lots=%d", tag, lots)
+            return None
+        protection_legs, income_legs = final
+        gross_credit = _net_premium(protection_legs, income_legs)  # before modelled paper slippage
+        if mode_paper:
+            _apply_paper_entry_slippage(protection_legs + income_legs)
+        net_premium = _net_premium(protection_legs, income_legs)
+        max_loss = wing * chain.lot_size * lots - net_premium
+        qty = chain.lot_size * lots
+        _LOG.info(
+            "%s candidate expiry=%s mode=%s lots=%d short_ce=%g short_pe=%g wing=%g spot=%.1f "
+            "gross_credit_pts=%.2f booked_credit_pts=%.2f max_loss=%.0f margin_1lot=%.0f stop_cost=%.0f vix=%s",
+            tag,
+            expiry,
+            "paper" if mode_paper else "live",
+            lots,
+            next(lg.strike for lg in income_legs if lg.instrument_type == "CE"),
+            next(lg.strike for lg in income_legs if lg.instrument_type == "PE"),
+            wing,
+            chain.spot,
+            gross_credit / qty if qty else 0.0,
+            net_premium / qty if qty else 0.0,
+            max_loss,
+            margin_1lot.total_margin,
+            stop_mult * gross_credit,
+            vix,
+        )  # fmt: skip
+        signal_id = f"SELLER-{uuid.uuid4().hex[:10].upper()}"
+        crm_signal = build_seller_crm_signal(
+            signal_id=signal_id,
+            underlying=underlying,
+            strategy_type=WEEKLY_CONDOR_TYPE,
+            lots=lots,
+            max_loss=max_loss,
+            max_profit=net_premium,
+            regime=regime,
+            vix=vix if vix is not None else 15.0,
+            registry_name=name,
+        )
+        crm_signal.strategy_name = name
+        if not self._crm_precheck(crm, crm_signal, crm_ctx, lots, underlying):
+            return None
+        if not await self._g9_review(
+            crm_signal,
+            crm_ctx,
+            underlying=underlying,
+            strategy_type=WEEKLY_CONDOR_TYPE,
+            regime=regime,
+            max_loss=max_loss,
+            max_profit=net_premium,
+            lots=lots,
+            vix=vix,
+        ):
+            return None
+        self._stamp_open_strategies(crm_ctx)
+        decision = crm.evaluate(crm_signal, crm_ctx)
+        log_gate_decisions(crm_signal, decision)
+        if not decision.approved or decision.final_quantity < lots:
+            _LOG.info(
+                "%s skipped reason=crm gate=%s detail=%s",
+                tag,
+                decision.blocking_gate,
+                decision.blocking_reason,
+            )
+            return None
+        pos = await self._execute_and_record(
+            underlying=underlying,
+            strategy_type=WEEKLY_CONDOR_TYPE,
+            protection_legs=protection_legs,
+            income_legs=income_legs,
+            lots=lots,
+            chain=chain,
+            net_premium=net_premium,
+            max_loss=max_loss,
+            max_profit=net_premium,
+            direction="credit",
+            signal_id=signal_id,
+            regime=regime,
+            today=today,
+            now=now,
+            is_paper=mode_paper,
+            # Own slot like the expiry fly (operator decision): the desk's spreads alone
+            # filled the shared ceiling (the shared ceiling was already used up, which would starve a
+            # strategy that gets one attempt a week. Its own cap is the structure-loss override.
+            skip_shared_risk=True,
+            broker=_route_broker,
+        )
+        if pos is not None:
+            # Frozen at entry: the backtest's stop is cost-to-close >= stop_value_multiple x the GROSS
+            # credit; designed_max_loss lifts the per-strategy daily-loss cap above the planned worst case.
+            meta = {
+                "designed_max_loss": max_loss,
+                "stop_cost_rupees": stop_mult * gross_credit,
+                "stop_value_multiple": stop_mult,
+                "gross_credit_rupees": gross_credit,
+                "short_distance_pct": dist,
+                "wing_points": wing,
+            }
+            pos.meta.update(meta)
+            if self._repo is not None:
+                try:
+                    await self._repo.set_legs_meta(pos.position_id, meta)
+                except Exception as exc:  # noqa: BLE001 -- in-memory meta still drives this process
+                    _LOG.error("%s meta_persist_failed id=%s err=%s", tag, pos.position_id, exc)
+        return pos
+
     async def sweep_expiry_guardian(self, today: date, now: datetime) -> None:
         """LAYER0-4 forced closes (options_spec.md §6) — highest priority,
         called before any other sweep in the orchestrator loop ordering. One position's
@@ -2501,7 +3210,18 @@ class SellerDesk:
             ).time()
             if now.time() < exit_by:
                 return
-        if pos.strategy_type in SHORT_PREMIUM_TYPES or _strangle:
+        if pos.strategy_type == WEEKLY_CONDOR_TYPE:
+            # Strategy-only exception (config nifty_weekly_iron_condor): a positional condor held to its
+            # expiry. No DTE<=3 close; on expiry day _manage_weekly_iron_condor exits at exit_by and the
+            # guardian takes over only from then, as the backstop.
+            if pos.expiry > today:
+                return
+            exit_by = datetime.strptime(
+                str(_seller_settings.weekly_iron_condor().get("exit_by", "15:00")), "%H:%M"
+            ).time()
+            if pos.expiry == today and now.time() < exit_by:
+                return
+        if pos.strategy_type in SHORT_PREMIUM_TYPES or _strangle or pos.strategy_type == BUYER_TYPE:
             # Intraday by design: the strategy's own loop exits at its exit_time; the guardian
             # only takes over from there as the backstop (a stale prior-day row falls through).
             exit_str = str(pos.meta.get("exit_time") or "15:01")
@@ -2513,6 +3233,72 @@ class SellerDesk:
         action = guardian_evaluate(d, now.time(), is_expiry_day=(pos.expiry == today))
         if action.close_now:
             await self._close_position(position_id, reason=action.reason)
+
+    async def _track_desk_book_levels(self, current_prices: dict[str, float]) -> None:
+        """Desk BOOK level tracker (src/options/desk_book_levels.py, record only): per mode, the open P&L of the
+        carry positions vs levels of their combined max profit -> DB options_desk_book_levels. A mode with an
+        unpriced leg is skipped (a blind mark never records); never raises into the sweep."""
+        try:
+            levels = _desk_levels.parse_levels(_seller_settings.desk_book_levels())
+            if not levels or self._repo is None:
+                return
+            store: dict[str, dict[str, Any]] | None = self.__dict__.get("_desk_book_levels")
+            if store is None:
+                store = await self._repo.load_desk_book_levels()
+                self.__dict__["_desk_book_levels"] = store
+            now = datetime.now(_IST)
+            for is_paper, book in ((True, "paper"), (False, "live")):
+                mine = [
+                    (pid, p)
+                    for pid, p in self.positions.items()
+                    if self._pos_is_paper(p) == is_paper and not is_same_day_position(p)
+                ]
+                if any(
+                    leg.tradingsymbol not in current_prices
+                    for _, p in mine
+                    for leg in p.protection_legs + p.income_legs
+                ):
+                    continue
+                st = store.setdefault(book, {})
+                if not mine and not st.get("ids"):
+                    continue
+                mtm = sum(self._unrealized_pnl(p, current_prices) for _, p in mine)
+                max_profit = sum(abs(float(p.entry_premium or 0.0)) for _, p in mine)
+                if _desk_levels.step(st, [pid for pid, _ in mine], mtm, max_profit, now, levels):
+                    _LOG.info(
+                        "desk_book_levels book=%s open=%d mtm=%.0f max_profit=%.0f peak=%.0f touches=%s",
+                        book,
+                        len(mine),
+                        mtm,
+                        max_profit,
+                        st["peak"],
+                        st["touches"],
+                    )
+                await self._repo.save_desk_book_levels(book, st)
+        except Exception as exc:  # noqa: BLE001 -- display/record only; the sweep must go on
+            _LOG.warning("desk_book_levels_failed err=%s", exc)
+
+    async def _giveback_shadow(
+        self, position_id: str, pos: OpenPosition, unrealized: float, prices: dict[str, float]
+    ) -> None:
+        """Multi-day giveback SHADOW (src/options/giveback_shadow.py): records rule touches in the position's
+        legs meta. Never closes, never sends an order; a failure never touches position management."""
+        try:
+            rules = _giveback.parse_rules(_seller_settings.giveback_shadow_multiday())
+            touches = _giveback.evaluate(pos, unrealized, prices, datetime.now(_IST), rules)
+            if not touches:
+                return
+            merged = {**(pos.meta.get(_giveback.META_KEY) or {}), **touches}
+            pos.meta[_giveback.META_KEY] = merged
+            for key, t in touches.items():
+                _LOG.info(
+                    "giveback_shadow_touched id=%s rule=%s peak=%.0f pnl=%.0f exit_cost_est=%.0f",
+                    position_id, key, t["peak"], t["pnl"], t["exit_cost_est"],
+                )  # fmt: skip
+            if self._repo is not None:
+                await self._repo.set_legs_meta(position_id, {_giveback.META_KEY: merged})
+        except Exception as exc:  # noqa: BLE001 -- research data only
+            _LOG.warning("giveback_shadow_failed id=%s err=%s", position_id, exc)
 
     async def _operator_close_one(self, position_id: str) -> None:
         """One operator close, isolated: a raise is logged CRITICAL once per id per process and
@@ -2578,6 +3364,7 @@ class SellerDesk:
         await self._resolve_held_positions()
         for _u, _c in chains.items():
             self._observe_chain(_u, _c, today)
+        await self._track_desk_book_levels(current_prices)
         expiry_chains: dict[tuple[str, date], OptionChain | None] = {}
         for position_id, pos in list(self.positions.items()):
             unrealized = self._unrealized_pnl(pos, current_prices)
@@ -2604,8 +3391,10 @@ class SellerDesk:
                         _LOG.warning(
                             "seller_desk_peak_persist_failed id=%s err=%s", position_id, exc
                         )
-            if pos.strategy_type in SHORT_PREMIUM_TYPES or is_strangle_position(
-                pos, EXPIRY_DAY_TYPE
+            if (
+                pos.strategy_type in SHORT_PREMIUM_TYPES
+                or pos.strategy_type == BUYER_TYPE  # own 10 s loop: Supertrend flip + time exit, nothing else
+                or is_strangle_position(pos, EXPIRY_DAY_TYPE)
             ):
                 # Per-leg SL + time exit live in src/options/short_premium.py (own 10s loop; this
                 # 5-minute sweep is far too coarse for a 23% leg stop). No rolls, ever.
@@ -2613,6 +3402,15 @@ class SellerDesk:
             if pos.strategy_type == EXPIRY_DAY_TYPE:
                 await self._manage_expiry_day(position_id, pos, unrealized, today, missing)
                 continue
+            if pos.strategy_type == WEEKLY_CONDOR_TYPE:
+                await self._manage_weekly_iron_condor(
+                    position_id, pos, current_prices, today, missing, datetime.now(_IST)
+                )
+                continue
+            if (
+                not missing
+            ):  # multi-day positions only (the two `continue`s above); a blind mark never records
+                await self._giveback_shadow(position_id, pos, unrealized, current_prices)
             # OptionLeg.delta is set once at entry and never touched again --
             # without this refresh, check_delta_breach_any_leg keeps comparing
             # against the entry-time delta forever, so a breach can never fire
@@ -2719,7 +3517,7 @@ class SellerDesk:
             )
             if any(a.action == "CLOSE" for a in actions):
                 reasons = ", ".join(a.reason for a in actions if a.action == "CLOSE")
-                await self._close_position(position_id, reason=reasons)
+                await self._close_isolated(position_id, reason=reasons)
                 continue
             if breach.action != "ADJUST":
                 continue
@@ -2776,7 +3574,102 @@ class SellerDesk:
             reason,
         )
         if reason is not None:
-            await self._close_position(position_id, reason=reason)
+            await self._close_isolated(position_id, reason=reason)
+
+    async def _manage_weekly_iron_condor(
+        self,
+        position_id: str,
+        pos: OpenPosition,
+        current_prices: dict[str, float],
+        today: date,
+        missing_legs: list[str],
+        now: datetime,
+    ) -> None:
+        """Hypothesis AA exits. Expiry day: close at exit_by (the guardian is only the backstop after
+        it). Every other day, ONCE inside stop_check_window: close when cost-to-close >= meta
+        stop_cost_rupees (stop_value_multiple x gross entry credit) -- the backtest's daily-close stop.
+        No take-profit, no rolls. An unpriced leg skips the check (logged) and it is retried on the
+        next sweep inside the window."""
+        cfg = _seller_settings.weekly_iron_condor()
+        now_t = now.time()
+        exit_by = datetime.strptime(str(cfg.get("exit_by", "15:00")), "%H:%M").time()
+        w0, w1 = (
+            datetime.strptime(x, "%H:%M").time()
+            for x in cfg.get("stop_check_window", ["15:15", "15:25"])
+        )
+        if pos.expiry <= today:
+            if now_t >= exit_by:
+                await self._close_weekly_condor(
+                    position_id, pos, current_prices,
+                    reason=f"WEEKLY_CONDOR_EXPIRY_EXIT {exit_by:%H:%M}", stop=False,
+                )  # fmt: skip
+            return
+        if not (w0 <= now_t <= w1) or pos.meta.get("stop_checked_on") == today.isoformat():
+            return
+        if missing_legs:
+            _LOG.warning(
+                "weekly_condor_stop_check_skipped id=%s reason=unpriced_legs legs=%s -- retried next sweep",
+                position_id,
+                missing_legs,
+            )
+            return
+        cost = sum(
+            (1.0 if leg.direction == "SELL" else -1.0)
+            * current_prices[leg.tradingsymbol]
+            * leg.quantity
+            for leg in pos.income_legs + pos.protection_legs
+        )
+        stop_cost = float(pos.meta.get("stop_cost_rupees") or 0.0)
+        triggered = stop_cost > 0.0 and cost >= stop_cost
+        if not triggered:  # a failed stop close is checked (and retried) again next sweep
+            pos.meta["stop_checked_on"] = today.isoformat()
+        _LOG.info(
+            "weekly_condor_stop_check id=%s mode=%s dte=%d cost_to_close=%.0f stop_cost=%.0f "
+            "booked_credit=%.0f triggered=%s",
+            position_id,
+            "paper" if self._pos_is_paper(pos) else "live",
+            compute_dte(pos.expiry, today),
+            cost,
+            stop_cost,
+            abs(pos.entry_premium),
+            triggered,
+        )
+        if self._repo is not None and not triggered:
+            try:
+                await self._repo.set_legs_meta(position_id, {"stop_checked_on": today.isoformat()})
+            except Exception as exc:  # noqa: BLE001 -- in-memory flag still holds this process
+                _LOG.warning("weekly_condor_meta_persist_failed id=%s err=%s", position_id, exc)
+        if triggered:
+            await self._close_weekly_condor(
+                position_id, pos, current_prices,
+                reason=f"WEEKLY_CONDOR_STOP cost={cost:.0f} >= {stop_cost:.0f}", stop=True,
+            )  # fmt: skip
+
+    async def _close_weekly_condor(
+        self,
+        position_id: str,
+        pos: OpenPosition,
+        current_prices: dict[str, float],
+        *,
+        reason: str,
+        stop: bool,
+    ) -> None:
+        """Close the whole condor. Paper: every leg fills at the price the decision saw PLUS modelled
+        slippage (paper_slippage; doubled for a stop), never at the LTP itself."""
+        if self._pos_is_paper(pos):
+            executor = self._executor_for_position(pos)
+            hint = getattr(executor, "hint_prices", None) if executor is not None else None
+            if callable(hint):
+                hint(
+                    {
+                        leg.tradingsymbol: paper_close_price(
+                            current_prices[leg.tradingsymbol], leg.direction, stop=stop
+                        )
+                        for leg in pos.income_legs + pos.protection_legs
+                        if leg.tradingsymbol in current_prices
+                    }
+                )
+        await self._close_isolated(position_id, reason=reason)
 
     def _open_duplicate_ids(
         self, underlying: str, strategy_type: str, expiry: date, mode_paper: bool
@@ -2863,7 +3756,7 @@ class SellerDesk:
         signal instead of silently skipping (found earlier -- a breached
         bull_put_spread logged the breach every cycle but never acted)."""
         if len(pos.income_legs) < 2:
-            await self._close_position(
+            await self._close_isolated(
                 position_id, reason=f"DELTA_BREACH_NO_UNTESTED_SIDE {breach.reason}"
             )
             return
@@ -2922,17 +3815,36 @@ class SellerDesk:
             remaining_premium=remaining_premium,
         )
         if decision.action == "CLOSE":
-            await self._close_position(position_id, reason=decision.reason)
+            await self._close_isolated(position_id, reason=decision.reason)
             return
 
         roll_exec = self._executor_for_position(pos)
         if roll_exec is None:
             return  # logged CRITICAL; never rolled through another mode's or broker's account
-        rolled = await roll_exec.roll_leg(untested_leg, new_leg, position_id)
+        try:
+            rolled = await roll_exec.roll_leg(untested_leg, new_leg, position_id)
+        except Exception as exc:  # noqa: BLE001 -- old leg not closed; retried next sweep
+            _LOG.error("seller_desk_adjustment_roll_failed id=%s err=%s", position_id, exc)
+            return
+        exits = getattr(roll_exec, "roll_exits", None)
+        if isinstance(exits, dict) and untested_leg.tradingsymbol in exits:
+            price = exits.pop(untested_leg.tradingsymbol)
+            await self._record_leg_exit(
+                pos,
+                untested_leg,
+                float(price if price is not None else untested_leg.premium),
+                now=datetime.now(_IST),
+                reason="ROLL",
+                trigger=None,
+                estimated=price is None,
+            )
         if rolled is None:
             _LOG.warning("seller_desk_adjustment_roll_failed id=%s", position_id)
             return
-        pos.income_legs = [rolled if leg is untested_leg else leg for leg in pos.income_legs]
+        if untested_leg in pos.income_legs:
+            pos.income_legs = [rolled if leg is untested_leg else leg for leg in pos.income_legs]
+        else:
+            pos.income_legs = [*pos.income_legs, rolled]
         pos.adjustments_made += 1
         _LOG.warning(
             "seller_desk_adjustment_executed id=%s old_strike=%.0f new_strike=%.0f "
@@ -2967,7 +3879,7 @@ class SellerDesk:
                 continue
             alert = evaluate_position_margin(pos.entry_margin, current)
             if alert.level == "CRITICAL":
-                await self._close_position(position_id, reason=alert.reason)
+                await self._close_isolated(position_id, reason=alert.reason)
 
     async def _run_autopsy(self, pos: OpenPosition, realized_pnl: float | None) -> None:
         """Post-close autopsy (options_spec.md 18): run every question we have inputs for
@@ -3036,12 +3948,18 @@ class SellerDesk:
         """Portfolio Greeks vs the weekly budgets (options_spec.md 8): advisories at 80% of
         budget, breach above it. Advisory only -- reducing a position is position_manager's
         job; auto-hedging via futures does not exist (no futures order path)."""
-        if not self.positions:
+        carry = [p for p in self.positions.values() if not is_same_day_position(p)]
+        same_day = [p.position_id for p in self.positions.values() if is_same_day_position(p)]
+        if same_day:
+            _LOG.debug(
+                "seller_desk_greeks_scope carry=%d same_day_excluded=%s", len(carry), same_day
+            )
+        if not carry:
             return
         rs = self.portfolio_greeks()
         portfolio = PortfolioGreeksRs(rs.net_delta, rs.net_gamma, rs.net_theta, rs.net_vega)
         legs = []
-        for pos in self.positions.values():
+        for pos in carry:
             p = to_rupees(self._native_greeks(pos), self._spot_for(pos))
             legs.append(
                 LegGreekInputs(
@@ -3171,8 +4089,10 @@ class SellerDesk:
         from src.risk.budget import get_budget as _rb_get_budget
         from src.risk.budget import get_current_equity as _rb_get_equity
 
-        cap = _rb_get_budget().options.max_loss_per_day_per_strategy_rupees(_rb_get_equity())
+        _opts = _rb_get_budget().options
+        _eq = _rb_get_equity()
         for sk, pnl in by_strategy.items():
+            cap = _opts.max_loss_per_day_for(sk[0], _eq)
             if cap > 0 and -pnl >= cap:
                 self._strategy_halted_day[sk] = today
                 _LOG.error(
@@ -3190,8 +4110,8 @@ class SellerDesk:
         """config/capital.json options.max_share_of_shared_risk (Layer 2, "if every
         open options structure hits its own stop, what's the worst case"): the sum of
         every open structure's own defined max loss, plus this candidate, must fit
-        under the ceiling. entry_margin IS each open position's max_loss (set at
-        entry), so this needs no extra bookkeeping. Returns a block reason, or None.
+        under the ceiling. MAX LOSS, never ``entry_margin``: that holds the broker's margin
+        (many times the loss of a defined-risk spread) earlier. Returns a block reason, or None.
 
         ``equity_key`` (per_broker_equity, a live entry): the ceiling is that broker's own
         equity share and only that broker's open structures count; unknown equity blocks."""
@@ -3206,12 +4126,7 @@ class SellerDesk:
         # options_intraday_short_premium and the expiry-day fly are exempt from every total/slot
         # cap and must not eat the headroom of the desk's other structures either: their risk is
         # their own defined loss.
-        open_total = sum(
-            p.entry_margin
-            for p in self.positions.values()
-            if p.strategy_type not in (*SHORT_PREMIUM_TYPES, EXPIRY_DAY_TYPE)
-            and (equity_key is None or self._pos_equity_key(p) == equity_key)
-        )
+        open_total = self._open_shared_risk(equity_key)
         projected = open_total + candidate_max_loss
         if projected > ceiling:
             return (
@@ -3219,6 +4134,25 @@ class SellerDesk:
                 f"{candidate_max_loss:.0f} projected=Rs{projected:.0f} > ceiling=Rs{ceiling:.0f}"
             )
         return None
+
+    def _open_shared_risk(self, equity_key: str | None) -> float:
+        return sum(
+            _open_max_loss(p)
+            for p in self.positions.values()
+            if p.strategy_type
+            not in (*SHORT_PREMIUM_TYPES, EXPIRY_DAY_TYPE, WEEKLY_CONDOR_TYPE, BUYER_TYPE)
+            and (equity_key is None or self._pos_equity_key(p) == equity_key)
+        )
+
+    def _lots_within_shared_risk(self, loss_per_lot: float, equity_key: str | None) -> int:
+        """Most lots whose max loss fits the room left under the shared-risk ceiling."""
+        from src.risk.budget import get_budget as _rb_get_budget
+
+        equity = self._equity_for(equity_key)
+        ceiling = _rb_get_budget().options.max_share_of_shared_risk_rupees(equity)
+        if loss_per_lot <= 0 or ceiling <= 0 or (equity_key is not None and equity <= 0):
+            return 0
+        return max(0, int((ceiling - self._open_shared_risk(equity_key)) / loss_per_lot + 1e-9))
 
     def strategy_halted_reason(
         self, name: str, today: date, is_paper: bool | None = None
@@ -3247,7 +4181,7 @@ class SellerDesk:
         from src.risk.budget import get_current_equity as _rb_get_equity
 
         _opt_budget = _rb_get_budget().options
-        legacy_cap = _opt_budget.max_loss_per_day_per_strategy_rupees(_rb_get_equity())
+        _legacy_equity = _rb_get_equity()
         by_strategy: dict[tuple[tuple[str, bool], str | None], list[OpenPosition]] = {}
         for pos in self.positions.values():
             sk = (_registry_strategy_for(pos.strategy_type), self._pos_is_paper(pos))
@@ -3257,7 +4191,7 @@ class SellerDesk:
             if self._strategy_halted_day.get(sk) == today:
                 continue
             if key is None:
-                cap = legacy_cap
+                cap = _opt_budget.max_loss_per_day_for(name, _legacy_equity)
             else:
                 _key_equity = self._equity_for(key)
                 if _key_equity <= 0:
@@ -3268,7 +4202,11 @@ class SellerDesk:
                         key,
                     )
                     continue
-                cap = _opt_budget.max_loss_per_day_per_strategy_rupees(_key_equity)
+                cap = _opt_budget.max_loss_per_day_for(name, _key_equity)
+            # Short-premium positions carry their planned worst loss (meta designed_max_loss): the cap is
+            # never below 1.25x it, so budget can't cut a trade that is running as designed.
+            designed = sum(float(p.meta.get("designed_max_loss") or 0.0) for p in positions)
+            cap = max(cap, DESIGNED_LOSS_CAP_BUFFER * designed)
             if cap <= 0:
                 continue
             unrealized = sum(self._unrealized_pnl(p, current_prices) for p in positions)
@@ -3287,10 +4225,15 @@ class SellerDesk:
                 len(positions),
             )
             for pos in positions:
-                await self._close_position(pos.position_id, reason="STRATEGY_DAILY_LOSS")
+                await self._close_isolated(pos.position_id, reason="STRATEGY_DAILY_LOSS")
 
     def entries_blocked_reason(
-        self, today: date, available_margin: float, is_paper: bool | None = None
+        self,
+        today: date,
+        available_margin: float,
+        is_paper: bool | None = None,
+        *,
+        breaker_cuts_size: bool = False,
     ) -> str | None:
         """Why NEW entries are blocked right now, or None. Existing positions are
         never touched by these blocks -- only new risk is refused.
@@ -3302,7 +4245,13 @@ class SellerDesk:
         - gap stress test: only when ``portfolio_risk.gap_risk_enforce`` is true.
         """
         mode = self._is_paper if is_paper is None else is_paper  # every check is per mode
-        if self._entries_halted_by_mode.get(mode) == today:
+        # OPTIONS KILL SWITCH (operator, src/options/options_kill_switch.py): refuses every new options entry of
+        # the scoped mode until Resume / 00:00 IST -- before any other check, never softened by breaker_cuts_size.
+        killed = _kill_switch.entries_blocked(bool(mode), today)
+        if killed:
+            return killed
+        # breaker_cuts_size: same-day short premium -- the caller cuts to MIN_LOTS instead.
+        if self._entries_halted_by_mode.get(mode) == today and not breaker_cuts_size:
             _LOG.debug("entries_blocked_reason_found reason=daily_pnl_circuit_breaker")
             return "daily_pnl_circuit_breaker"
         committed = sum(
@@ -3430,9 +4379,9 @@ class SellerDesk:
             self._per_broker_daily_loss_breaker(today, current_prices, _all_strategies_pct)
 
         self._gap_blocked_by_mode = {}
-        for underlying, mode in {
-            (p.underlying, self._pos_is_paper(p)) for p in self.positions.values()
-        }:
+        # Overnight gap stress = CARRY book only; a same-day position is flat before any overnight gap.
+        carry_book = [p for p in self.positions.values() if not is_same_day_position(p)]
+        for underlying, mode in {(p.underlying, self._pos_is_paper(p)) for p in carry_book}:
             chain = chains.get(underlying)
             if chain is None:
                 continue
@@ -3444,7 +4393,7 @@ class SellerDesk:
                 continue
             book = [
                 p
-                for p in self.positions.values()
+                for p in carry_book
                 if p.underlying == underlying and self._pos_is_paper(p) == mode
             ]
             results = run_gap_stress_test(
@@ -3513,17 +4462,64 @@ class SellerDesk:
         reason: str,
         trigger: float | None,
     ) -> bool:
+        # Another path may have closed this while we waited for the lock: a second market
+        # order would open a new position.
+        if (
+            leg not in pos.income_legs
+            and leg not in pos.protection_legs
+            or leg.tradingsymbol in (pos.meta.get("close_sent") or {})
+        ):
+            return True
         executor = self._executor_for_position(pos)
         if executor is None:
             return False  # logged CRITICAL; the caller retries next tick
+        if _xstop.live_stop(pos, leg.tradingsymbol) is not None and await _xstop.poll_stop(
+            self, pos, leg, now
+        ):
+            return True  # the exchange already stopped it: booked at its real fill, no order
         if not self._pos_is_paper(pos):
             _booked, blocked = await self._sync_position_with_broker(
-                pos, now=now, ltps={leg.tradingsymbol: ltp} if ltp is not None else None
+                pos,
+                now=now,
+                ltps={leg.tradingsymbol: ltp} if ltp is not None else None,
+                closing=True,
             )
             if leg not in pos.income_legs and leg not in pos.protection_legs:
                 return True  # already flat at the broker: booked as EXTERNAL_CLOSE, no order
             if leg.tradingsymbol in blocked:
                 return False  # flat-unconfirmed or unreconciled: never a blind order
+        xrow = _xstop.live_stop(pos, leg.tradingsymbol)
+        if xrow is not None:
+            # Single-owner rule: re-price the resting stop itself, never a second exit order.
+            price = _xstop.limit_for(
+                ltp if ltp is not None else float(xrow["limit"]), float(xrow["buffer_pct"])
+            )
+            try:
+                fill = await executor.close_via_stop(
+                    leg, str(xrow["order_id"]), price, pos.position_id
+                )
+            except Exception as exc:  # noqa: BLE001 -- the caller alerts and retries
+                _LOG.error(
+                    "seller_desk_leg_close_via_stop_failed id=%s leg=%s order_id=%s err=%s",
+                    pos.position_id,
+                    leg.tradingsymbol,
+                    xrow["order_id"],
+                    exc,
+                )
+                return False
+            pos.meta.get(_xstop.META_KEY, {}).pop(leg.tradingsymbol, None)
+            await self._record_leg_exit(
+                pos,
+                leg,
+                float(fill if fill is not None else (ltp if ltp is not None else leg.premium)),
+                now=now,
+                reason=reason,
+                trigger=trigger,
+                estimated=leg.tradingsymbol in getattr(executor, "estimated_closes", ()),
+                exit_method="exchange",
+                stop_order_id=str(xrow["order_id"]),
+            )
+            return True
         hint = getattr(executor, "hint_prices", None)
         paper_px: float | None = None
         if ltp is not None and callable(hint):
@@ -3571,8 +4567,11 @@ class SellerDesk:
         trigger: float | None,
         estimated: bool,
         paper_slippage: float | None = None,
+        exit_method: str | None = None,
+        stop_order_id: str | None = None,
     ) -> None:
-        """Move a closed leg to ``pos.closed_legs``, persist it, log it and send its Telegram alert."""
+        """Move a closed leg to ``pos.closed_legs``, persist it, log it and send its Telegram alert.
+        ``exit_method`` "exchange" marks a close made by (or through) the leg's resting exchange stop."""
         rec: dict[str, Any] = {
             "tradingsymbol": leg.tradingsymbol,
             "instrument_type": leg.instrument_type,
@@ -3590,11 +4589,31 @@ class SellerDesk:
         }
         if paper_slippage is not None:
             rec["paper_slippage"] = paper_slippage
+        rec["exit_method"] = exit_method or "engine"
+        if stop_order_id is not None:
+            rec["stop_order_id"] = stop_order_id
         if estimated:
             rec["exit_estimated"] = True
+        if leg.tradingsymbol in pos.meta.get("qty_from_broker", []):
+            rec["qty_from_broker"] = True
         (pos.income_legs if leg in pos.income_legs else pos.protection_legs).remove(leg)
         pos.closed_legs.append(rec)
         slip = (exit_premium - trigger) if trigger is not None else None
+        if slip is not None and trigger:
+            # One line per stop exit for the slippage scorecard (scripts/reports/stop_slippage_scorecard.py).
+            _LOG.warning(
+                "stop_exit_measured id=%s type=%s mode=%s broker=%s method=%s leg=%s trigger=%.2f "
+                "fill=%.2f slip_pct=%.2f",
+                pos.position_id,
+                pos.strategy_type,
+                "paper" if self._pos_is_paper(pos) else "live",
+                pos.exec_broker or "-",
+                rec["exit_method"],
+                leg.tradingsymbol,
+                trigger,
+                exit_premium,
+                (slip if leg.direction == "SELL" else -slip) / trigger * 100.0,
+            )
         _LOG.warning(
             "seller_desk_leg_closed id=%s type=%s leg=%s reason=%s entry=%.2f trigger=%s exit=%.2f "
             "slippage_vs_trigger=%s booked=%.0f",
@@ -3623,7 +4642,10 @@ class SellerDesk:
                 symbol=leg.tradingsymbol,
                 segment=Segment.OPTIONS,
                 dedupe_key=f"legclose:{pos.position_id}:{leg.tradingsymbol}",
-                leg_label=f"{pos.underlying.split(':')[-1]} {leg.strike:g} {leg.instrument_type}",
+                leg_label=_alert_leg_name(
+                    pos.underlying, pos.expiry, leg.strike, leg.instrument_type
+                ),
+                strategy_name=_alert_strategy_name(pos.strategy_type),
                 side=leg.direction,
                 qty=qty,
                 entry=leg.premium,
@@ -3665,6 +4687,7 @@ class SellerDesk:
         *,
         now: datetime,
         ltps: dict[str, float] | None = None,
+        closing: bool = False,
     ) -> tuple[int, set[str]]:
         """Compare each open leg of a LIVE position with its broker's net book.
 
@@ -3672,7 +4695,9 @@ class SellerDesk:
         outside the agent -- booked as EXTERNAL_CLOSE (exit at LTP, marked estimated so the
         closed fill sweep replaces it with the broker's real fill) once a SECOND read at least
         one fastest-loop tick later still shows it flat (a single read right after an entry
-        fill can lag). Anything else: CRITICAL alert, the leg is never auto-traded.
+        fill can lag). Broker holds a different quantity the same way round: the exit (``closing``)
+        sends the broker's quantity (a shortfall is confirmed by a second read too). Anything else:
+        CRITICAL alert, the leg is never auto-traded.
 
         Returns (legs booked, legs blocked from any automated order this time). An unreadable
         book, or an instrument absent from it, checks nothing: the caller behaves as before."""
@@ -3697,6 +4722,24 @@ class SellerDesk:
             seen_key = (pos.position_id, leg.tradingsymbol)
             if at_broker is None or at_broker == ours:
                 self._flat_seen.pop(seen_key, None)
+                continue
+            if _xstop.live_stop(pos, leg.tradingsymbol) is not None:
+                # A leg owning a resting exchange stop: the stop's own state decides. Filled -> booked at
+                # its real fill (never EXTERNAL_CLOSE); still working / part-filled -> no order from here.
+                if await _xstop.poll_stop(self, pos, leg, now):
+                    self._flat_seen.pop(seen_key, None)
+                    expected[k] = ours - _signed_qty(leg)
+                    booked += 1
+                elif not closing:  # a close re-prices this same order for its remaining qty
+                    blocked.add(leg.tradingsymbol)
+                    _LOG.warning(
+                        "seller_desk_leg_exchange_stop_working id=%s leg=%s broker_net=%d "
+                        "expected=%d -- no order; the stop or its rescue closes it",
+                        pos.position_id,
+                        leg.tradingsymbol,
+                        at_broker,
+                        ours,
+                    )
                 continue
             if at_broker == ours - _signed_qty(leg):
                 first = self._flat_seen.setdefault(seen_key, mono)
@@ -3736,6 +4779,19 @@ class SellerDesk:
                     px,
                 )
                 continue
+            lots = await self._broker_exit_lots(executor, pos, leg, net)
+            if lots is not None:
+                if lots < leg.lots and mono - self._flat_seen.setdefault(seen_key, mono) < (
+                    _FLAT_CONFIRM_S
+                ):
+                    blocked.add(leg.tradingsymbol)
+                elif closing:
+                    expected[k] = ours - _signed_qty(leg)
+                    self._set_exit_lots(pos, leg, lots)
+                    expected[k] += _signed_qty(leg)
+                else:
+                    self._alert_broker_qty(pos, leg, at_broker, ours)
+                continue
             self._flat_seen.pop(seen_key, None)
             blocked.add(leg.tradingsymbol)
             _LOG.critical(
@@ -3762,6 +4818,81 @@ class SellerDesk:
             except Exception as aerr:  # noqa: BLE001 -- the CRITICAL log already fired
                 _LOG.error("seller_desk_broker_mismatch_alert_failed err=%s", aerr)
         return booked, blocked
+
+    async def _broker_exit_lots(
+        self, executor: Any, pos: OpenPosition, leg: OptionLeg, net: dict[str, int]
+    ) -> int | None:
+        """The lots an exit of ``leg`` must send, from the broker's book (see _exit_lots)."""
+        k = _net_key(leg.tradingsymbol)
+        by_product = getattr(executor, "product_quantities", None)
+        if by_product is None:
+            held = net.get(k)
+        else:
+            try:
+                held = (await by_product()).get((k, leg.product))
+            except Exception as exc:  # noqa: BLE001 -- unknown book: decide nothing from it
+                _LOG.warning("seller_desk_broker_sync_unread id=%s err=%r", pos.position_id, exc)
+                return None
+        if held is None:
+            return None
+        others = sum(
+            _signed_qty(o)
+            for p in (*self.positions.values(), *self.held_positions.values())
+            if not self._pos_is_paper(p) and p.exec_broker == pos.exec_broker
+            for o in p.income_legs + p.protection_legs
+            if o is not leg
+            and o.product == leg.product
+            and _net_key(o.tradingsymbol) == k
+            and o.tradingsymbol not in (p.meta.get("close_sent") or {})
+        )
+        return _exit_lots(held, others, leg)
+
+    def _set_exit_lots(self, pos: OpenPosition, leg: OptionLeg, lots: int) -> None:
+        """Make the exit send what the broker holds (operator decision)."""
+        if lots == leg.lots:
+            return
+        msg = (
+            f"Options {pos.position_id}: exiting {lots} lot(s) of {leg.tradingsymbol} as "
+            f"{pos.exec_broker or 'the broker'} holds (record had {leg.lots}). P&L of the difference "
+            f"uses the agent's entry price."
+        )
+        _LOG.warning("seller_desk_leg_exit_qty_from_broker %s", msg)
+        leg.lots = lots
+        pos.meta["qty_from_broker"] = sorted(
+            {*pos.meta.get("qty_from_broker", []), leg.tradingsymbol}
+        )
+        from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+        operator_alerts.raise_alert(
+            msg,
+            source=f"options_leg_broker_qty:{pos.position_id}:{leg.tradingsymbol}",
+            display={"mode": "LIVE"},
+            tier="CRITICAL",
+            dedupe_seconds=3600,
+        )
+
+    def _alert_broker_qty(
+        self, pos: OpenPosition, leg: OptionLeg, at_broker: int, ours: int
+    ) -> None:
+        """Broker and record differ while the position is open: say so before the exit does."""
+        _LOG.warning(
+            "seller_desk_leg_broker_qty_differs id=%s leg=%s broker_net=%d expected=%d "
+            "-- the exit will send the broker's quantity",
+            pos.position_id,
+            leg.tradingsymbol,
+            at_broker,
+            ours,
+        )
+        from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+        operator_alerts.raise_alert(
+            f"Options {pos.position_id}: {pos.exec_broker or 'the broker'} holds {at_broker} of "
+            f"{leg.tradingsymbol}, the agent's record is {ours}. The agent's stop / exit will close "
+            f"the broker's {leg.product} quantity; the stop level stays on the agent's entry price.",
+            source=f"options_leg_broker_differs:{pos.position_id}:{leg.tradingsymbol}",
+            tier="CRITICAL",
+            dedupe_seconds=3600,
+        )
 
     async def sync_with_broker(self) -> int:
         """Every open LIVE position vs its broker's own book (run every 30 s by the orchestrator).
@@ -3906,6 +5037,18 @@ class SellerDesk:
                 sent[leg.tradingsymbol] = None  # already closed at the broker; fill unknown
                 expected[k] = ours - _signed(leg)
                 continue
+            if at_broker is not None:
+                lots = await self._broker_exit_lots(executor, pos, leg, net)
+                seen = (pos.position_id, leg.tradingsymbol)
+                if lots is not None and (
+                    lots >= leg.lots
+                    or _monotonic() - self._flat_seen.setdefault(seen, _monotonic())
+                    >= _FLAT_CONFIRM_S
+                ):
+                    expected[k] = ours - _signed(leg)
+                    self._set_exit_lots(pos, leg, lots)
+                    expected[k] += _signed(leg)
+                    continue
             _LOG.critical(
                 "seller_desk_partial_close_unreconciled id=%s leg=%s broker_net=%s expected=%d "
                 "-- stays ON HOLD, no order sent",
@@ -3935,13 +5078,62 @@ class SellerDesk:
                 await self._repo.set_legs_meta(pos.position_id, {"close_sent": dict(sent)})
         return True
 
+    async def _hint_paper_close(self, executor: Any, leg: OptionLeg, reason: str) -> None:
+        """Paper fills at the current price PLUS modelled slippage (doubled for a stop); the
+        weekly condor hints its own."""
+        try:
+            mark = await executor.last_price(leg.tradingsymbol)
+            if mark is not None:
+                stop = any(k in reason.upper() for k in ("STOP", "LOSS", "DELTA", "BREACH"))
+                executor.hint_prices(
+                    {leg.tradingsymbol: paper_close_price(float(mark), leg.direction, stop=stop)}
+                )
+        except Exception as exc:  # noqa: BLE001 -- the close matters more than the simulated price
+            _LOG.warning("paper_close_hint_failed leg=%s err=%s", leg.tradingsymbol, exc)
+
+    async def _close_isolated(self, position_id: str, *, reason: str) -> None:
+        """_close_position for the sweeps: a refused or unfilled close is alerted and retried
+        next sweep, and the remaining positions are still managed."""
+        try:
+            await self._close_position(position_id, reason=reason)
+        except Exception as exc:  # noqa: BLE001
+            _LOG.error("seller_desk_close_failed id=%s reason=%s err=%r", position_id, reason, exc)
+            from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+            operator_alerts.raise_alert(
+                f"Options {position_id}: close ({reason}) failed: {exc}. Retried next sweep; "
+                "check the broker if it repeats.",
+                source=f"options_close_failed:{position_id}",
+                tier="CRITICAL",
+                dedupe_seconds=1800,
+            )
+
+    async def _close_through_stop(
+        self, executor: Any, pos: OpenPosition, leg: OptionLeg, xrow: dict[str, Any]
+    ) -> float | None:
+        """Close a leg that owns a resting exchange stop through that order (src/options/exchange_stop.py),
+        priced off the live quote (the stop's own limit when no quote). Drops the stop from meta once done."""
+        ltp: float | None = None
+        try:
+            ltp = await executor.last_price(leg.tradingsymbol)
+        except Exception as exc:  # noqa: BLE001 -- priced off the stop's limit instead
+            _LOG.warning("seller_desk_stop_close_ltp_failed leg=%s err=%s", leg.tradingsymbol, exc)
+        price = _xstop.limit_for(
+            ltp if ltp is not None else float(xrow["limit"]), float(xrow["buffer_pct"])
+        )
+        fill: float | None = await executor.close_via_stop(
+            leg, str(xrow["order_id"]), price, pos.position_id
+        )
+        pos.meta.get(_xstop.META_KEY, {}).pop(leg.tradingsymbol, None)
+        return fill
+
     async def _close_position(self, position_id: str, *, reason: str) -> None:
         async with self._pos_lock(position_id):
             await self._close_position_locked(position_id, reason=reason)
 
     async def _close_position_locked(self, position_id: str, *, reason: str) -> None:
         pos = self.positions.get(position_id)
-        held_ok = reason in ("OPERATOR_CLOSE", "PARTIAL_CLOSE_RESUMED")
+        held_ok = reason in ("OPERATOR_CLOSE", "PARTIAL_CLOSE_RESUMED", _kill_switch.KILL_REASON)
         if pos is None and held_ok:
             pos = self.held_positions.get(position_id)  # a held position exits ONLY this way
         if pos is None:
@@ -3949,9 +5141,17 @@ class SellerDesk:
         close_exec = self._executor_for_position(pos, allow_held=held_ok)
         if close_exec is None:
             return  # logged CRITICAL; kept open so the next sweep tries again
+        now_x = datetime.now(_IST)
+        for leg in list(pos.income_legs):
+            if _xstop.live_stop(pos, leg.tradingsymbol) is not None:
+                await _xstop.poll_stop(
+                    self, pos, leg, now_x
+                )  # a fill the exchange made is booked first
         if not pos.hold and not pos.meta.get("close_sent") and not self._pos_is_paper(pos):
             # Broker truth first: legs already flat there are booked, never re-sent.
-            _booked, blocked = await self._sync_position_with_broker(pos, now=datetime.now(_IST))
+            _booked, blocked = await self._sync_position_with_broker(
+                pos, now=datetime.now(_IST), closing=True
+            )
             if blocked:
                 raise RuntimeError(
                     f"close of {position_id}: legs {sorted(blocked)} not confirmed at the "
@@ -3970,8 +5170,14 @@ class SellerDesk:
             if leg.tradingsymbol in sent:
                 exit_price = sent[leg.tradingsymbol]
             else:
+                if self._pos_is_paper(pos) and not reason.startswith("WEEKLY_CONDOR"):
+                    await self._hint_paper_close(close_exec, leg, reason)
                 try:
-                    exit_price = await close_exec.close_leg(leg, position_id)
+                    xrow = _xstop.live_stop(pos, leg.tradingsymbol)
+                    if xrow is not None:  # single owner: re-price the resting stop, no second order
+                        exit_price = await self._close_through_stop(close_exec, pos, leg, xrow)
+                    else:
+                        exit_price = await close_exec.close_leg(leg, position_id)
                 except Exception as exc:
                     if sent:
                         await self._hold_partial_close(pos, leg, exc, reason=reason)
@@ -4003,7 +5209,9 @@ class SellerDesk:
         # EXIT alert shows where the total came from.
         leg_pnls: list[dict[str, Any]] = [
             {
-                "leg": f"{c['instrument_type']} {float(c['strike']):g}",
+                "leg": _alert_leg_name(
+                    pos.underlying, pos.expiry, float(c["strike"]), c["instrument_type"]
+                ),
                 "pnl": (1.0 if c.get("direction") == "BUY" else -1.0)
                 * (float(c["exit_premium"]) - float(c["premium"]))
                 * int(c.get("lots", 1))
@@ -4015,7 +5223,9 @@ class SellerDesk:
             if lg.tradingsymbol in exit_prices:
                 leg_pnls.append(
                     {
-                        "leg": f"{lg.instrument_type} {lg.strike:g}",
+                        "leg": _alert_leg_name(
+                            pos.underlying, pos.expiry, lg.strike, lg.instrument_type
+                        ),
                         "pnl": (1.0 if lg.direction == "BUY" else -1.0)
                         * (exit_prices[lg.tradingsymbol] - lg.premium)
                         * lg.quantity,
@@ -4093,6 +5303,7 @@ class SellerDesk:
                 reason=reason,
                 net_pnl=realized_pnl if pnl_complete else 0.0,
                 leg_pnls=leg_pnls,
+                strategy_name=_alert_strategy_name(pos.strategy_type),
             )
         except Exception:  # notify() must never fail the trade path
             pass

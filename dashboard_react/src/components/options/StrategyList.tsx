@@ -49,7 +49,7 @@ export function StrategyList({
             <div className={cn(COLS, 'px-4 py-3 text-xs text-gray-500 bg-[#0d1117] border-b border-gray-800')}>
               <span>Strategy</span>
               <span>Mode</span>
-              <span>Underlying · structure</span>
+              <span>Underlying</span>
               <span className="text-right">Legs</span>
               <span className="text-right">Total P&amp;L</span>
               <span className="text-right">Target (exit)</span>
@@ -69,8 +69,8 @@ export function StrategyList({
               >
                 <span className="font-semibold text-indigo-400 truncate">{g.name}</span>
                 <span><ModeBadge isPaper={g.isPaper} /></span>
-                <span className="text-gray-400 truncate">{g.underlyings} · {g.structures}</span>
-                <span className="text-right tabular-nums text-gray-300">{g.openLegs}</span>
+                <span className="text-gray-300 truncate">{g.underlyings}</span>
+                <span className="text-right tabular-nums text-gray-300" title="open legs / total legs">{g.openLegs}/{g.totalLegs}</span>
                 <span className={cn('text-right font-semibold tabular-nums', pnlClass(g.total))}>{fmtSigned(g.total)}</span>
                 <span className="text-right tabular-nums text-green-400 truncate">{exitText(g.target, g.targetPct, 1)}</span>
                 <span className="text-right tabular-nums text-red-400 truncate">{exitText(g.stop, g.stopPct, -1)}</span>

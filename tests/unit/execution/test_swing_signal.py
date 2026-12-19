@@ -27,8 +27,14 @@ from src.orchestrator import _execute_swing_signal
 
 _IST = ZoneInfo("Asia/Kolkata")
 _NOW = datetime(2026, 7, 29, 16, 0, tzinfo=_IST)  # Wednesday, AMO-window open (market_hours.json)
+# confidence: a real Signal always carries it; the swing path reads it for llm_swing_agent's
+# origination-vs-G9 disagreement log.
 _SIG = SimpleNamespace(
-    entry_price=100.0, sl=95.0, target=110.0, direction=SimpleNamespace(value="LONG")
+    entry_price=100.0,
+    sl=95.0,
+    target=110.0,
+    confidence=0.6,
+    direction=SimpleNamespace(value="LONG"),
 )
 
 
@@ -220,6 +226,8 @@ async def test_swing_scan_fetches_ohlcv_with_bare_symbol(tmp_path: Path) -> None
         "strategy_registry": SimpleNamespace(all_enabled=lambda: [fake_strategy]),
         "ohlcv_repo": SimpleNamespace(fetch_dataframe=fake_fetch),
         "watchlist": ["RELIANCE", "TCS"],
+        # The scan waits for today's EOD candle download.
+        "eod_ohlcv_done_date": _NOW.date(),
     }
 
     orig_sleep = asyncio.sleep
@@ -555,3 +563,46 @@ async def test_swing_g9_leaves_not_required_strategies_untouched(
 
     assert reason == "executed"
     assert calls == []
+
+
+def _resting(state: OrderState) -> SimpleNamespace:
+    return SimpleNamespace(
+        agent_trade_id="TRD-REST", state=state, fill_price=0.0, filled_quantity=0
+    )
+
+
+@pytest.mark.asyncio  # type: ignore[misc]
+@pytest.mark.parametrize(
+    ("state", "sent"), [(OrderState.OPEN, 1), (OrderState.SUBMITTED, 1), (OrderState.REJECTED, 0)]
+)
+async def test_resting_swing_order_sends_advance_message(
+    monkeypatch: pytest.MonkeyPatch, state: OrderState, sent: int
+) -> None:
+    """earlier: the operator wants to know the evening before what will be bought."""
+    import src.notifications as notif
+
+    calls: list[tuple[object, dict[str, object]]] = []
+    monkeypatch.setattr(notif, "notify", lambda kind, **k: calls.append((kind, k)))
+    shared = _shared()
+    lc = shared["lifecycle"]
+    lc._is_paper = True  # type: ignore[attr-defined]
+    lc.track_pending_entry = MagicMock()  # type: ignore[attr-defined]
+    lc.place_entry_protection_and_poll.return_value = _resting(state)  # type: ignore[attr-defined]
+    out = await _execute_swing_signal(shared, "band_book", "NSE:FAKESYM", _SIG, _NOW)
+    assert out[4] == "not_filled"
+    waiting = [k for kind, k in calls if kind == notif.EventKind.ORDER_WAITING]
+    assert len(waiting) == sent
+    if sent:
+        assert waiting[0]["is_paper"] is True and waiting[0]["symbol"] == "FAKESYM"
+        assert waiting[0]["qty"] == 10 and waiting[0]["price"] == 100.0
+        assert waiting[0]["dedupe_key"] == "waiting:TRD-REST"
+
+
+@pytest.mark.asyncio  # type: ignore[misc]
+async def test_filled_swing_order_sends_no_waiting_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import src.notifications as notif
+
+    calls: list[object] = []
+    monkeypatch.setattr(notif, "notify", lambda kind, **k: calls.append(kind))
+    await _execute_swing_signal(_shared(), "band_book", "NSE:FAKESYM", _SIG, _NOW)
+    assert notif.EventKind.ORDER_WAITING not in calls

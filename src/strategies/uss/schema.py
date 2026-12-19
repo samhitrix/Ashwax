@@ -68,6 +68,8 @@ class SLMethod(StrEnum):
     ENTRY_CANDLE = "entry_candle"  # SL at the low/high of the entry (breakout) candle itself
     PULLBACK_LOW = "pullback_low"  # SL at the tracked pullback low (from a
     # `pullback_trigger` PATTERN condition) minus atr_multiplier × ATR(atr_period)
+    SMA_BAND = "sma_band"  # SL buffer_pct below SMA(low, period) (long); not clamped
+    # to max_sl_pct -- CRM G1 still enforces the operator limit except for paper own books
 
 
 class TargetMethod(StrEnum):
@@ -158,6 +160,7 @@ class StopLoss(BaseModel):
     fixed_points: float | None = None
     lookback_days: int | None = None
     range_fraction: float | None = None  # for orb_range: SL = entry ± fraction × OR width
+    period: int | None = None  # for sma_band: the SMA length
 
 
 class Target(BaseModel):
@@ -179,6 +182,7 @@ class TrailingStop(BaseModel):
     chandelier_period: int | None = None
     chandelier_multiplier: float | None = None
     fixed_pct: float | None = None
+    buffer_pct: float = 0.0  # sma_band: keep the stop this % beyond the band
 
 
 class GivebackLock(BaseModel):
@@ -227,6 +231,9 @@ class ExitConditions(BaseModel):
     # Tighten-only profit ratchet and session-clock stop decay (None/[] => off).
     giveback_lock: GivebackLock | None = None
     time_decay: list[TimeDecayStep] = Field(default_factory=list)
+    # Exit at the close when the WHOLE candle is beyond SMA(low, n) for a long
+    # (high below it) / SMA(high, n) for a short. None = off.
+    band_exit_period: int | None = None
 
 
 class MarketFilter(BaseModel):

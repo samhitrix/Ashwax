@@ -253,12 +253,20 @@ def test_count_limits_do_not_scale_with_equity(tmp_path: Path) -> None:
 def test_shipped_config_matches_the_approved_plan_numbers() -> None:
     b = load_risk_budget(ROOT / "config" / "capital.json")
     equity = 2_000_000.0
-    assert b.options.max_structure_loss_per_strategy_rupees(equity) == pytest.approx(15_000)
+    assert b.options.max_structure_loss_per_strategy_rupees(equity) == pytest.approx(
+        20_000
+    )  # 1%
     assert b.options.max_loss_per_day_per_strategy_rupees(equity) == pytest.approx(5_000)
-    assert b.options.max_loss_per_day_all_strategies_rupees(equity) == pytest.approx(10_000)
+    assert b.options.max_loss_per_day_all_strategies_rupees(equity) == pytest.approx(
+        20_000
+    )  # 1%
     assert b.options.max_share_of_shared_risk_rupees(equity) == pytest.approx(60_000)
-    assert b.swing.max_loss_per_trade_rupees(equity) == pytest.approx(4_000)
-    assert b.swing.max_share_of_shared_risk_rupees(equity) == pytest.approx(20_000)
+    assert b.swing.max_loss_per_trade_rupees(equity) == pytest.approx(
+        5_000
+    )  # 0.25%
+    assert b.swing.max_share_of_shared_risk_rupees(equity) == pytest.approx(
+        60_000
+    )  # swing max_share_of_shared_risk 3%
     assert b.intraday.max_loss_per_trade_rupees(equity) == pytest.approx(1_000)
     assert b.intraday.max_share_of_shared_risk_rupees(equity) == pytest.approx(2_000)
     assert b.intraday.max_loss_per_day_rupees(equity) == pytest.approx(3_000)
@@ -295,3 +303,51 @@ def test_zero_or_negative_equity_falls_back_rather_than_zeroing_every_limit() ->
         assert budget_mod.get_current_equity() > 0
     finally:
         budget_mod._current_equity = None
+
+
+# ---------------------------------------------------------------- per-strategy daily-loss overrides
+def test_per_strategy_override_applies_only_to_its_strategy(tmp_path: Path) -> None:
+    cfg = _base()
+    cfg["options"]["max_loss_per_day_per_strategy_overrides"] = {"_rule": "x", "straddle_x": "0.4%"}
+    o = load_risk_budget(_write(tmp_path, cfg)).options
+    assert o.max_loss_per_day_for("straddle_x", 1_000_000) == pytest.approx(4000.0)
+    assert o.max_loss_per_day_for("other", 1_000_000) == pytest.approx(
+        o.max_loss_per_day_per_strategy_rupees(1_000_000)
+    )
+
+
+def test_override_above_the_all_options_cap_is_refused(tmp_path: Path) -> None:
+    cfg = _base()
+    over = float(cfg["options"]["max_loss_per_day_all_options_strategies"].rstrip("%")) + 0.1
+    cfg["options"]["max_loss_per_day_per_strategy_overrides"] = {"straddle_x": f"{over:g}%"}
+    with pytest.raises(CapitalConfigError, match="straddle_x"):
+        load_risk_budget(_write(tmp_path, cfg))
+
+
+# ---------------------------------------------------------------- per-strategy structure-loss overrides
+def test_structure_override_applies_only_to_its_strategy(tmp_path: Path) -> None:
+    cfg = _base()
+    cfg["options"]["max_structure_loss_per_strategy_overrides"] = {"_rule": "x", "condor_x": "1.2%"}
+    o = load_risk_budget(_write(tmp_path, cfg)).options
+    assert o.structure_loss_pct_for("condor_x") == pytest.approx(1.2)
+    assert o.structure_loss_pct_for("other") == pytest.approx(o.max_structure_loss_per_strategy_pct)
+
+
+def test_structure_override_above_the_segment_ceiling_is_refused(tmp_path: Path) -> None:
+    cfg = _base()
+    over = float(cfg["options"]["max_share_of_shared_risk"].rstrip("%")) + 0.5
+    cfg["options"]["max_structure_loss_per_strategy_overrides"] = {"condor_x": f"{over:g}%"}
+    with pytest.raises(CapitalConfigError, match="condor_x"):
+        load_risk_budget(_write(tmp_path, cfg))
+
+
+def test_g8_uses_the_strategy_structure_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from src.risk import crm
+
+    rules = SimpleNamespace(max_structure_loss_per_strategy_overrides_pct=(("condor_x", 2.0),))
+    monkeypatch.setattr("src.risk.budget.get_budget", lambda: SimpleNamespace(options=rules))
+    ctx = SimpleNamespace(current_equity=4_000_000.0, max_options_structure_loss_per_trade=40_000.0)
+    assert crm._options_structure_cap("condor_x", ctx) == pytest.approx(80_000.0)
+    assert crm._options_structure_cap("other", ctx) == pytest.approx(40_000.0)

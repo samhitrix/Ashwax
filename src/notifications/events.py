@@ -15,6 +15,9 @@ from typing import Any
 class EventKind(StrEnum):
     ENTRY_FILL = "ENTRY_FILL"
     ENTRY_REJECTED = "ENTRY_REJECTED"
+    # A swing order was placed and rests until the next open: the operator sees the
+    # evening before what may be bought. The fill itself still sends ENTRY_FILL.
+    ORDER_WAITING = "ORDER_WAITING"
     EXIT = "EXIT"
     MODIFY_SL = "MODIFY_SL"
     PARTIAL_BOOK = "PARTIAL_BOOK"
@@ -37,6 +40,16 @@ class EventKind(StrEnum):
     # The ONE message sent on a weekday NSE holiday: every other scheduled
     # message and LLM call is skipped on non-trading days.
     MARKET_HOLIDAY = "MARKET_HOLIDAY"
+    # Once per trading day from 15 December until next year's NSE holiday list is in
+    # config/holidays/nse_holidays.json: without it holidays trade as normal days.
+    HOLIDAY_LIST_MISSING = "HOLIDAY_LIST_MISSING"
+    # The daily NSE check (src/market/holiday_sync.py) added holidays or found a mismatch.
+    HOLIDAY_LIST_UPDATED = "HOLIDAY_LIST_UPDATED"
+    # A broker login worked or failed (src/infrastructure/login_alerts.py).
+    BROKER_LOGIN = "BROKER_LOGIN"
+    # Once per trading day after close: the SMA445 band paper forward-test book
+    # (the design notes, src/reporting/sma445_band_daily.py).
+    SMA445_BAND_DAILY = "SMA445_BAND_DAILY"
 
 
 class Segment(StrEnum):
@@ -72,6 +85,7 @@ class Priority(StrEnum):
 _PRIORITY: dict[EventKind, Priority] = {
     EventKind.ENTRY_FILL: Priority.CRITICAL,
     EventKind.ENTRY_REJECTED: Priority.CRITICAL,
+    EventKind.ORDER_WAITING: Priority.CRITICAL,
     EventKind.EXIT: Priority.CRITICAL,
     EventKind.PARTIAL_BOOK: Priority.CRITICAL,
     EventKind.MODIFY_SL: Priority.NORMAL,
@@ -81,12 +95,17 @@ _PRIORITY: dict[EventKind, Priority] = {
     EventKind.LLM_HEALTH: Priority.NORMAL,
     EventKind.LLM_FUNNEL: Priority.NORMAL,
     EventKind.MARKET_HOLIDAY: Priority.NORMAL,
+    EventKind.HOLIDAY_LIST_MISSING: Priority.NORMAL,
+    EventKind.HOLIDAY_LIST_UPDATED: Priority.NORMAL,
+    EventKind.BROKER_LOGIN: Priority.CRITICAL,
+    EventKind.SMA445_BAND_DAILY: Priority.NORMAL,
 }
 
 # config/notifications.json "events" keys, per kind.
 _CONFIG_KEY: dict[EventKind, str] = {
     EventKind.ENTRY_FILL: "entry_fill",
     EventKind.ENTRY_REJECTED: "entry_rejected",
+    EventKind.ORDER_WAITING: "order_waiting",
     EventKind.EXIT: "exit",
     EventKind.MODIFY_SL: "modify_sl",
     EventKind.PARTIAL_BOOK: "partial_book",
@@ -96,6 +115,10 @@ _CONFIG_KEY: dict[EventKind, str] = {
     EventKind.LLM_HEALTH: "llm_health",
     EventKind.LLM_FUNNEL: "llm_funnel",
     EventKind.MARKET_HOLIDAY: "market_holiday",
+    EventKind.HOLIDAY_LIST_MISSING: "holiday_list_missing",
+    EventKind.HOLIDAY_LIST_UPDATED: "holiday_list_updated",
+    EventKind.SMA445_BAND_DAILY: "sma445_band_daily",
+    EventKind.BROKER_LOGIN: "broker_login",
 }
 
 

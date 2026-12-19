@@ -5,6 +5,7 @@ import { useModeFilterStore } from '../store/modeFilterStore';
 import { ModeToggle } from './ModeToggle';
 import { groupByStrategy, viewOf, type ViewPosition } from './options/aggregate';
 import { FundsMarginsPanel } from './options/FundsMarginsPanel';
+import { OptionsKillSwitch } from './options/OptionsKillSwitch';
 import { StrategyDetail, type DetailView } from './options/StrategyDetail';
 import { StrategyList } from './options/StrategyList';
 import type { OptionPosition } from './options/types';
@@ -57,7 +58,10 @@ export function OptionsTrading() {
             <p className="text-sm text-gray-400">Open strategies, paper and live — click one for its positions</p>
           </div>
         )}
-        <ModeToggle />
+        <div className="flex flex-wrap items-center gap-3">
+          <OptionsKillSwitch positions={allPositions} />
+          <ModeToggle />
+        </div>
       </div>
 
       {inDetail ? (

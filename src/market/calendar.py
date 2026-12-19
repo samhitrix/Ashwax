@@ -17,6 +17,7 @@ bare ``now.weekday() < 5`` check that ignored the calendar entirely.
 from __future__ import annotations
 
 import json
+import os
 from datetime import date, datetime
 from pathlib import Path
 
@@ -58,6 +59,29 @@ def reload() -> set[date]:
     return load_holidays()
 
 
+def add_holidays(new: list[tuple[date, str]]) -> None:
+    """Add closures to the file and to the cached set (in place, so holders of it see them).
+
+    Used by src/market/holiday_sync.py; existing entries are never changed or removed.
+    """
+    data = json.loads(_HOLIDAYS_PATH.read_text(encoding="utf-8"))
+    rows = data["holidays"] + [{"date": d.isoformat(), "name": n} for d, n in new]
+    rows.sort(key=lambda r: r["date"])
+    data["holidays"] = rows
+    data["year"] = int(rows[-1]["date"][:4])
+    parts = []
+    for key, value in data.items():
+        if key == "holidays":
+            body = ",\n".join("    " + json.dumps(r, ensure_ascii=False) for r in value)
+            parts.append(f'  "holidays": [\n{body}\n  ]')
+        else:
+            parts.append(f"  {json.dumps(key)}: {json.dumps(value, ensure_ascii=False)}")
+    tmp = _HOLIDAYS_PATH.with_suffix(".tmp")
+    tmp.write_text("{\n" + ",\n".join(parts) + "\n}\n", encoding="utf-8")
+    os.replace(tmp, _HOLIDAYS_PATH)
+    load_holidays().update(d for d, _ in new)
+
+
 def is_holiday(d: date) -> bool:
     """True if ``d`` is a full NSE market closure."""
     return d in load_holidays()
@@ -72,6 +96,20 @@ def holiday_name(d: date) -> str:
         if o["date"] == d.isoformat():
             return str(o.get("name", ""))
     return ""
+
+
+def missing_holiday_year(today: date) -> int | None:
+    """The year whose holiday list should be in the file by now but isn't, else None.
+
+    The current year must always be listed; next year's is expected from 15 December,
+    when NSE has normally published it.
+    """
+    listed = {d.year for d in load_holidays()}
+    if today.year not in listed:
+        return today.year
+    if today >= date(today.year, 12, 15) and today.year + 1 not in listed:
+        return today.year + 1
+    return None
 
 
 def is_trading_day(d: date) -> bool:

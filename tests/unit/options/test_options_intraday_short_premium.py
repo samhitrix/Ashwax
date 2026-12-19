@@ -131,6 +131,7 @@ def test_defaults_are_the_users_tested_strangle() -> None:
     [
         {"allow_naked": False},  # wing_points 0 + not opted in
         {"exit_time": "16:00"},  # after the F&O close: could never fill
+        {"exit_time": "15:35"},  # F&O still open, but the expiring weekly stopped at 15:30
         {"entry_time": "15:00", "exit_time": "14:00"},
         {"sl_pct": 0},
         {"sl_pct": 600},
@@ -263,13 +264,14 @@ async def test_not_blocked_by_other_open_positions_or_per_index_cap(
     assert await _enter(desk) is not None and len(ex.executed) == 1
 
 
-async def test_strategy_halt_and_entry_breaker_still_apply() -> None:
+async def test_own_strategy_halt_applies_but_all_options_breaker_does_not() -> None:
     desk, ex = _new_desk()
     desk._strategy_halted_day[(_NAME, True)] = _MON
-    assert await _enter(desk) is None
+    assert await _enter(desk) is None and ex.executed == []
+    # earlier operator rule: the all-options backstop no longer blocks short-premium entries.
     desk2, ex2 = _new_desk()
     desk2._entries_halted_by_mode[True] = _MON
-    assert await _enter(desk2) is None and ex2.executed == [] and ex.executed == []
+    assert await _enter(desk2) is not None and ex2.executed
 
 
 async def test_live_registry_mode_routes_to_the_live_executor() -> None:
@@ -769,6 +771,9 @@ def _budget(monkeypatch: pytest.MonkeyPatch, equity: float, pct: float = 0.25) -
         def max_loss_per_day_per_strategy_rupees(self, eq: float) -> float:
             return eq * pct / 100.0
 
+        def max_loss_per_day_for(self, name: str, eq: float) -> float:
+            return eq * pct / 100.0
+
     monkeypatch.setattr(rb, "get_budget", lambda: SimpleNamespace(options=_Opt()))
     monkeypatch.setattr(rb, "get_current_equity", lambda: equity)
 
@@ -870,11 +875,57 @@ async def test_auto_lots_refused_only_when_not_even_one_lot_margins(
     assert pos is None  # 1 lot needs 250k
 
 
-async def test_fixed_lots_are_never_silently_resized_for_margin(
+async def test_fixed_lots_step_down_to_fit_margin_down_to_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pos, _ = await _enter_with_margin(monkeypatch, 600_000, {"lots": 3, "max_lots": 5})
-    assert pos is None  # 3 x 250k > 600k: refused, not shrunk to 2
+    # operator rule: fixed 5 lots, room for 4 (4 x 250k = 1.0M <= 1.1M < 1.25M) -> trades 4
+    pos, _ = await _enter_with_margin(monkeypatch, 1_100_000, {"lots": 5, "max_lots": 10})
+    assert pos is not None and pos.lots == 4
+    assert all(leg.lots == 4 for leg in pos.income_legs)
+    # operator: short of margin -> trade 1 lot rather than send an order that is refused
+    pos, _ = await _enter_with_margin(monkeypatch, 300_000, {"lots": 3, "max_lots": 5})
+    assert pos is not None and pos.lots == 1
+
+
+class _KiteShapedExecutor(_PxExecutor):
+    """Per lot: netted 291k, but leg-by-leg placing needs 298k (made-up figures)."""
+
+    async def get_order_margin_for_structure(self, protection_legs, income_legs, signal_id):  # type: ignore[no-untyped-def]
+        from src.brokers.base import OrderMarginResult
+
+        n = income_legs[0].lots
+        return OrderMarginResult(total_margin=291_000.0 * n, initial_margin=298_000.0 * n)
+
+
+async def _enter_live_margin(monkeypatch, available: float):  # type: ignore[no-untyped-def]
+    _budget(monkeypatch, 4_000_000)
+    desk, _ = _new_desk()
+    desk._alt_executor = _KiteShapedExecutor()  # live route
+    return await st.run_entry(
+        desk,
+        st.parse_cfg({**_CFG, "lots": 2, "max_lots": 2}),
+        "NSE:NIFTY",
+        today=_MON,
+        now=_AT,
+        available_margin=available,
+        regime="UNKNOWN",
+        vix=13.0,
+        crm=_APPROVE_ALL_CRM,
+        crm_ctx=_ctx("live"),
+    )
+
+
+async def test_naked_shorts_are_sized_on_the_pre_hedge_margin_plus_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2 lots look affordable on the netted figure but not on what leg-by-leg placing needs
+    pos = await _enter_live_margin(monkeypatch, 591_000)
+    assert pos is not None and pos.lots == 1
+    # 2 x 298k = 596k fits only with the 2% buffer: 607.9k
+    pos = await _enter_live_margin(monkeypatch, 600_000)
+    assert pos is not None and pos.lots == 1
+    pos = await _enter_live_margin(monkeypatch, 610_000)
+    assert pos is not None and pos.lots == 2
 
 
 def test_invalid_sizing_config_is_refused() -> None:
@@ -989,7 +1040,8 @@ async def test_closing_a_leg_sends_the_realised_pnl_alert_and_the_exit_lists_eac
     assert len(leg_alerts) == 1
     a = leg_alerts[0]
     assert a["realized_pnl"] == pytest.approx(-617.5)
-    assert a["leg_label"] == "NIFTY 23850 PE" and a["segment"] == sd.Segment.OPTIONS
+    assert a["leg_label"] == "NIFTY 13OCT 23850 PE" and a["segment"] == sd.Segment.OPTIONS
+    assert a["strategy_name"] == "options_intraday_short_premium"
     assert a["entry"] == 40.0 and a["exit"] == 49.5
 
     await _manage(
@@ -1000,7 +1052,10 @@ async def test_closing_a_leg_sends_the_realised_pnl_alert_and_the_exit_lists_eac
         -617.5 + 15.0 * 65
     )  # total = booked + final leg
     legs = {x["leg"]: x["pnl"] for x in exits[0]["leg_pnls"]}
-    assert legs == {"PE 23850": pytest.approx(-617.5), "CE 24150": pytest.approx(15.0 * 65)}
+    assert legs == {
+        "NIFTY 13OCT 23850 PE": pytest.approx(-617.5),
+        "NIFTY 13OCT 24150 CE": pytest.approx(15.0 * 65),
+    }
     assert pos.position_id not in desk.positions
 
 
@@ -1080,3 +1135,79 @@ async def test_live_short_premium_with_a_usable_route_trades_as_today() -> None:
     pos = await _enter(desk, ctx=ctx)
     assert pos is not None and pos.is_paper is False
     assert live_exec.executed and not paper_exec.executed
+
+
+class _LossGateCRM:
+    """A loss gate is tripped: CRM approves at most 2 lots (operator decision), never refuses."""
+
+    def __init__(self) -> None:
+        self.evaluated: list[int] = []
+
+    def _d(self, signal):  # type: ignore[no-untyped-def]
+        from src.risk.crm import CRMDecision, GateDecision, GateResult  # noqa: PLC0415
+
+        q = min(signal.intended_quantity, 2)
+        return CRMDecision(
+            signal_id=signal.signal_id,
+            approved=True,
+            final_quantity=q,
+            gate_results=[GateResult("G1", GateDecision.MODIFY, "daily options loss cap", q)],
+        )
+
+    def precheck_without_llm(self, signal, ctx):  # type: ignore[no-untyped-def]
+        return self._d(signal)
+
+    def evaluate(self, signal, ctx):  # type: ignore[no-untyped-def]
+        self.evaluated.append(signal.intended_quantity)
+        return self._d(signal)
+
+
+async def test_loss_gate_cuts_a_five_lot_entry_to_two_instead_of_refusing_it() -> None:
+    desk, ex = _new_desk()
+    crm = _LossGateCRM()
+    pos = await _enter(desk, cfg={"lots": 5, "max_lots": 5}, crm=crm)
+    assert pos is not None and pos.lots == 2 and ex.executed
+    assert crm.evaluated == [2]  # the real CRM check saw the cut size, not 5
+
+
+async def test_all_options_breaker_cuts_size_instead_of_skipping() -> None:
+    desk, ex = _new_desk()
+    desk._entries_halted_by_mode[True] = _MON
+    pos = await _enter(desk, cfg={"lots": 5, "max_lots": 5})
+    assert pos is not None and pos.lots == 2 and ex.executed
+
+
+# earlier: margin is checked and lots decided BEFORE any order; free margin is read again at the
+# last moment, and if it no longer fits nothing is sent (no half structure, no brokerage wasted).
+async def _enter_live_with_free_margin(monkeypatch, free_now: float):  # type: ignore[no-untyped-def]
+    _budget(monkeypatch, 4_000_000)
+    desk, _ = _new_desk()
+    ex = _KiteShapedExecutor()
+
+    async def _free() -> float:
+        return free_now
+
+    ex.free_margin = _free  # type: ignore[attr-defined]
+    desk._alt_executor = ex
+    pos = await st.run_entry(
+        desk,
+        st.parse_cfg({**_CFG, "lots": 2, "max_lots": 2}),
+        "NSE:NIFTY",
+        today=_MON,
+        now=_AT,
+        available_margin=1e6,  # what the cycle read when it started
+        regime="UNKNOWN",
+        vix=13.0,
+        crm=_APPROVE_ALL_CRM,
+        crm_ctx=_ctx("live"),
+    )
+    return pos, ex
+
+
+async def test_free_margin_gone_by_order_time_sends_no_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pos, ex = await _enter_live_with_free_margin(monkeypatch, 100_000)
+    assert pos is None and not ex.executed
+    pos, ex = await _enter_live_with_free_margin(monkeypatch, 700_000)
+    assert pos is not None and ex.executed

@@ -151,3 +151,13 @@ def test_on_change_unset_by_default() -> None:
     mgr = AlertManager()
     a = mgr.raise_alert(AlertTier.WARNING, "no hook wired")
     assert mgr.active() == [a]
+
+
+def test_to_item_carries_display_fields_only_when_given() -> None:
+    from src.infrastructure.alert_system import AlertManager, AlertTier
+
+    m = AlertManager()
+    plain = m.raise_alert(AlertTier.INFO, "raw text")
+    tagged = m.raise_alert(AlertTier.INFO, "raw text", display={"mode": "LIVE", "title": "t"})
+    assert set(plain.to_item()) == {"id", "ts", "tier", "message", "acknowledged"}
+    assert tagged.to_item()["mode"] == "LIVE" and tagged.to_item()["message"] == "raw text"

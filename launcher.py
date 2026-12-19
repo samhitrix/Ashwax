@@ -52,6 +52,7 @@ API_CMD = [
 ]
 DASHBOARD_CMD = ["npm", "run", "dev"]
 ORCHESTRATOR_CMD = [sys.executable, "-m", "src.orchestrator", "--paper"]
+WATCHER_CMD = [sys.executable, "-m", "src.watcher"]
 
 # Windows: start each child in its OWN console process group so a control event
 # raised by (or sent to) one child can never propagate to the launcher or to its
@@ -235,10 +236,10 @@ def _angel_one_login_and_report(log: _AshwaxAdapter) -> bool:
 
 
 def _flattrade_check_and_report(log: _AshwaxAdapter) -> bool:
-    """Validate the stored Flattrade token. It NEVER logs in: Flattrade's daily login is
-    manual-assisted (python -m src.brokers.flattrade_auth). An expired token is a WARNING
-    telling the operator what to run; the orchestrator's _flattrade_token_refresh_loop raises
-    the operator alert (this process has no alert surface). Never raises."""
+    """Validate the Flattrade token, logging in with TOTP when credentials are stored
+    (flattrade_auth.auto_refresh). If that leaves no valid token: a WARNING telling the
+    operator what to run; the orchestrator's _flattrade_token_refresh_loop raises the
+    operator alert (this process has no alert surface). Never raises."""
     log.info("flattrade_token_check_start")
     try:
         from src.brokers import flattrade_auth
@@ -559,6 +560,188 @@ def _spawn_orchestrator(
     return orch
 
 
+# ── Watcher (read-only monitor, NOT a core process) ──────────────────────────────
+# The watcher only observes. It is never in `procs`, so its death can never trip
+# core_process_down_stopping, and nothing in _WatcherSupervisor may raise or block.
+# config/watcher.json "enabled": false (the shipped value) is the rollback: not spawned.
+WATCHER_CONFIG = ROOT / "config" / "watcher.json"
+_WATCHER_MAX_RESTARTS = 5
+_WATCHER_RESTART_WINDOW_S = 3600.0
+# The loop polls every 2 s: without this pause a one-minute fault (DB down) would burn all
+# 5 restarts in ~10 s and leave the watcher off for the rest of the day.
+_WATCHER_RESTART_DELAY_S = 30.0
+_WATCHER_EXIT_OFF = 0  # disabled in config, or finished: switched off, do not restart
+_WATCHER_EXIT_BAD_CONFIG = 2  # config invalid: a restart would fail the same way
+
+
+def _watcher_enabled(path: Path = WATCHER_CONFIG) -> bool:
+    """True only when watcher.json says `"enabled": true`. Any read/parse problem is False
+    (logged), so a broken file can never make the launcher spawn or crash."""
+    import json as _json
+
+    try:
+        raw = _json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("watcher config is not a JSON object")
+        return raw.get("enabled") is True
+    except Exception as exc:  # noqa: BLE001 — unreadable config means "watcher off"
+        logging.getLogger("launcher").warning(
+            "watcher_config_unreadable | %s | %s", path, repr(exc)[:160]
+        )
+        return False
+
+
+def _watcher_may_restart(restarts: list[float], now: float) -> bool:
+    """At most _WATCHER_MAX_RESTARTS restarts per _WATCHER_RESTART_WINDOW_S."""
+    return sum(1 for t in restarts if now - t < _WATCHER_RESTART_WINDOW_S) < _WATCHER_MAX_RESTARTS
+
+
+def _spawn_watcher(
+    threads: list[threading.Thread], log: logging.LoggerAdapter[logging.Logger]
+) -> subprocess.Popen[bytes]:
+    proc = subprocess.Popen(  # noqa: S603
+        WATCHER_CMD,
+        cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        creationflags=_NEW_GROUP,
+    )
+    try:
+        t = threading.Thread(target=_stream, args=(proc, get_logger("watcher_stdout")), daemon=True)
+        t.start()
+        threads.append(t)
+    except Exception:
+        proc.kill()  # never leave a watcher running with nobody draining its stdout
+        raise
+    return proc
+
+
+def _push_alert_async(text: str, log: _AshwaxAdapter) -> threading.Thread | None:
+    """_push_alert on a daemon thread. _push_alert is synchronous (urlopen timeout 10 s, DNS
+    and TLS not covered by it), and the main loop also runs the orchestrator hang watchdog,
+    so a watcher alert must never occupy that loop. Never raises."""
+    try:
+        t = threading.Thread(target=_push_alert, args=(text, log), daemon=True)
+        t.start()
+        return t
+    except Exception as exc:  # noqa: BLE001
+        with contextlib.suppress(Exception):
+            log.warning("watcher_alert_thread_failed", extra={"ctx": {"error": repr(exc)[:160]}})
+        return None
+
+
+class _WatcherSupervisor:
+    """Spawns the watcher and restarts it when it dies. Holds all watcher state so main()
+    stays small. start() and poll() never raise and never block (no sleep: callers pass
+    time.monotonic()); an exception is logged and swallowed, never reaching the stack."""
+
+    def __init__(self, threads: list[threading.Thread], log: _AshwaxAdapter) -> None:
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._threads = threads
+        self._log = log
+        self._restarts: list[float] = []
+        self._next_action = 0.0  # earliest time poll() acts again (restart delay / error backoff)
+        self._done = False  # off, bad config or restart limit hit: no more restarts
+
+    def _say(self, level: str, msg: str, **ctx: Any) -> None:
+        try:  # logging must not be able to raise out of the supervisor either
+            getattr(self._log, level)(msg, extra={"ctx": ctx})
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _alert(self, text: str) -> None:
+        try:
+            _push_alert_async(text, self._log)
+        except Exception as exc:  # noqa: BLE001
+            self._say("warning", "watcher_alert_failed", error=repr(exc)[:160])
+
+    def start(self, now: float) -> None:
+        try:
+            if not _watcher_enabled():
+                self._done = True
+                self._say("info", "watcher_disabled")
+                return
+            self.proc = _spawn_watcher(self._threads, self._log)
+            self._say("info", "watcher_started", pid=self.proc.pid)
+        except Exception as exc:  # noqa: BLE001
+            self._restarts.append(now)  # a failed start counts against the restart limit
+            self._on_error(now, exc)
+
+    def poll(self, now: float) -> None:
+        if self._done or now < self._next_action:
+            return
+        try:
+            if self.proc is not None:
+                code = self.proc.poll()
+                if code is not None:
+                    self._on_exit(code, now)
+            elif _watcher_may_restart(self._restarts, now):
+                self._restarts = [t for t in self._restarts if now - t < _WATCHER_RESTART_WINDOW_S]
+                self._restarts.append(now)  # counted before the attempt: Popen may fail
+                self.proc = _spawn_watcher(self._threads, self._log)
+                self._say("info", "watcher_restarted", pid=self.proc.pid)
+            else:
+                self._give_up(
+                    "ASHWAX: watcher crashed 5x in 1h and was not restarted. "
+                    "Trading continues unwatched.",
+                    "watcher_restart_limit",
+                )
+        except Exception as exc:  # noqa: BLE001
+            self._on_error(now, exc)
+
+    def request_stop(self) -> None:
+        """Shutdown step 1: ask the watcher to stop (same signal the other children get).
+        Never raises: a failure here must not skip the stop of the core processes."""
+        try:
+            p = self.proc
+            if p is not None and p.poll() is None:
+                if sys.platform == "win32":
+                    try:
+                        p.send_signal(signal.CTRL_BREAK_EVENT)
+                    except (OSError, ValueError):
+                        p.terminate()
+                else:
+                    p.terminate()
+        except Exception as exc:  # noqa: BLE001
+            self._say("error", "watcher_stop_failed", error=f"{type(exc).__name__}: {exc}"[:200])
+
+    def kill(self) -> None:
+        """Shutdown step 2, after the shared wait: kill the watcher if it is still alive."""
+        try:
+            if self.proc is not None and self.proc.poll() is None:
+                self.proc.kill()
+        except Exception as exc:  # noqa: BLE001
+            self._say("error", "watcher_kill_failed", error=f"{type(exc).__name__}: {exc}"[:200])
+
+    def _on_exit(self, code: int, now: float) -> None:
+        self._say("warning", "watcher_exited", pid=self.proc.pid if self.proc else 0, code=code)
+        self.proc = None
+        if code == _WATCHER_EXIT_OFF:
+            self._done = True
+            self._say("info", "watcher_exited_off")
+        elif code == _WATCHER_EXIT_BAD_CONFIG:
+            self._give_up(
+                "ASHWAX: config/watcher.json is invalid, so the watcher did not start. "
+                "Trading continues unwatched. Fix the file and restart the launcher.",
+                "watcher_config_invalid",
+            )
+        else:
+            self._next_action = now + _WATCHER_RESTART_DELAY_S
+
+    def _give_up(self, alert_text: str, reason: str) -> None:
+        self._done = True
+        self._say("error", reason, action="not restarting")
+        self._alert(alert_text)
+
+    def _on_error(self, now: float, exc: Exception) -> None:
+        self._next_action = now + _WATCHER_RESTART_DELAY_S  # back off: no log spam every 2 s
+        self._say(
+            "error",
+            "watcher_supervisor_error" if self.proc is not None else "watcher_start_failed",
+            error=f"{type(exc).__name__}: {exc}"[:200],
+        )
+
+
 def main() -> None:
     # Full-fidelity UTF-8 on the launcher's own stdout (the service pipe defaults to cp1252);
     # errors="replace" so nothing can ever raise here. _safe_print covers a stream that
@@ -570,6 +753,7 @@ def main() -> None:
 
     procs: list[subprocess.Popen[bytes]] = []
     threads: list[threading.Thread] = []
+    watcher = _WatcherSupervisor(threads, log)  # not in procs: its death never stops the stack
 
     log.info("ashwax_starting", extra={"ctx": {"version": "3.0"}})
 
@@ -633,6 +817,9 @@ def main() -> None:
         )
         log.info("press_ctrl_c_to_stop")
 
+        # ── Watcher (read-only monitor; off unless config/watcher.json enables it) ──
+        watcher.start(time.monotonic())
+
         # p.poll() keeps returning the same cached exit code forever once a
         # process has died — without de-duping, a dead child logs the same
         # "process_exited" warning every 2s indefinitely while the launcher
@@ -644,6 +831,7 @@ def main() -> None:
         next_watchdog = time.monotonic() + _WATCHDOG_POLL_S
         while True:
             time.sleep(2)
+            watcher.poll(time.monotonic())  # never raises, never blocks
             if orch.poll() is None and time.monotonic() >= next_watchdog:
                 next_watchdog = time.monotonic() + _WATCHDOG_POLL_S
                 age = _heartbeat_age()
@@ -710,10 +898,14 @@ def main() -> None:
                         p.terminate()
                 else:
                     p.terminate()
+        # the watcher is not in `procs` (its death never stops the stack); its stop steps are
+        # guarded and share the same wait
+        watcher.request_stop()
         time.sleep(2)
         for p in procs:
             if p.poll() is None:
                 p.kill()
+        watcher.kill()
         log.info("done")
 
 

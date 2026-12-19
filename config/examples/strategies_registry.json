@@ -68,6 +68,28 @@
       "_note": "Details removed from the public copy."
     },
     {
+      "name": "options_intraday_sensex_straddle",
+      "llm_gate_required": false,
+      "source": "BUILTIN",
+      "spec_path": "strategies/builtin/options_intraday_sensex_straddle.json",
+      "enabled": true,
+      "min_quality_score": 0,
+      "execution_mode": "paper",
+      "broker": "paper",
+      "_note": "Details removed from the public copy."
+    },
+    {
+      "name": "options_intraday_nifty_straddle",
+      "llm_gate_required": false,
+      "source": "BUILTIN",
+      "spec_path": "strategies/builtin/options_intraday_nifty_straddle.json",
+      "enabled": true,
+      "min_quality_score": 0,
+      "execution_mode": "paper",
+      "broker": "paper",
+      "_note": "Details removed from the public copy."
+    },
+    {
       "name": "options_intraday_short_premium2",
       "llm_gate_required": false,
       "source": "BUILTIN",
@@ -83,6 +105,17 @@
       "llm_gate_required": true,
       "source": "BUILTIN",
       "spec_path": "strategies/builtin/options_expiry_day.json",
+      "enabled": true,
+      "min_quality_score": 0,
+      "execution_mode": "paper",
+      "broker": "paper",
+      "_note": "Details removed from the public copy."
+    },
+    {
+      "name": "nifty_weekly_iron_condor",
+      "llm_gate_required": true,
+      "source": "BUILTIN",
+      "spec_path": "strategies/builtin/nifty_weekly_iron_condor.json",
       "enabled": true,
       "min_quality_score": 0,
       "execution_mode": "paper",
@@ -116,6 +149,28 @@
       "llm_originated": true,
       "source": "BUILTIN",
       "spec_path": "strategies/builtin/llm_intraday_agent.json",
+      "enabled": true,
+      "min_quality_score": 65,
+      "execution_mode": "paper",
+      "broker": "paper",
+      "_note": "Details removed from the public copy."
+    },
+    {
+      "name": "llm_trader_vol_fade",
+      "source": "BUILTIN",
+      "spec_path": "strategies/builtin/llm_trader_vol_fade.json",
+      "enabled": false,
+      "min_quality_score": 65,
+      "llm_gate_required": false,
+      "execution_mode": "paper",
+      "broker": "paper",
+      "_note": "Details removed from the public copy."
+    },
+    {
+      "name": "sma445_band_portfolio",
+      "llm_gate_required": false,
+      "source": "BUILTIN",
+      "spec_path": "strategies/builtin/sma445_band_portfolio.json",
       "enabled": true,
       "min_quality_score": 65,
       "execution_mode": "paper",

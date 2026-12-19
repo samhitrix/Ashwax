@@ -167,15 +167,20 @@ def _margin_from_kite(data: dict[str, Any]) -> Margin:
     cash = float(available.get("cash", 0.0) or 0.0)
     if not cash:
         cash = float(available.get("live_balance", 0.0) or 0.0)
+    net = float(equity.get("net", 0.0))
+    used = float(equity.get("utilised", {}).get("debits", 0.0))
     return Margin(
-        equity=float(equity.get("net", 0.0)),
+        # Account value (cash + collateral). `net` alone is what is left after margin, so it
+        # collapsed with a position open (it can fall to a fraction of the account value) and every percentage
+        # limit collapsed with it.
+        equity=net + used,
         available_cash=cash,
-        used_margin=float(equity.get("utilised", {}).get("debits", 0.0)),
+        used_margin=used,
         collateral=float(available.get("collateral", 0.0)),
         # Kite's `net` is the "available margin" it shows: cash + collateral - utilised. Usable
         # for F&O (a straddle was refused against the cash-only figure while pledged
         # collateral was available).
-        fno_available=float(equity.get("net", 0.0)),
+        fno_available=net,
     )
 
 
@@ -183,8 +188,8 @@ def _order_margin_from_kite(data: dict[str, Any]) -> OrderMarginResult:
     """Map a Kite basket_order_margins payload to OrderMarginResult.
 
     VERIFIED against a live call earlier (two NIFTY weekly short legs): the reply is
-    ``{"initial": {..., "total": 189981.22}, "final": {..., "total": 184839.72},
-    "orders": [{..., "total": 160708.5}, {..., "total": 29272.7}], "charges": {...}}``.
+    ``{"initial": {..., "total": 190000.0}, "final": {..., "total": 185000.0},
+    "orders": [{..., "total": 160000.0}, {..., "total": 30000.0}], "charges": {...}}``.
     ``initial`` is the margin before the basket's hedge/netting benefit, ``final`` is after it --
     ``final.total`` is the netted basket figure this class promises (see OrderMarginResult), and
     ``orders[i].total`` are the stand-alone per-leg figures (diagnostic only, never summed).
@@ -199,7 +204,17 @@ def _order_margin_from_kite(data: dict[str, Any]) -> OrderMarginResult:
                 for o in payload.get("orders", [])
                 if isinstance(o, dict) and "total" in o
             ]
-            return OrderMarginResult(total_margin=float(final["total"]), per_leg=per_leg, raw=data)
+            initial = payload.get("initial")
+            return OrderMarginResult(
+                total_margin=float(final["total"]),
+                per_leg=per_leg,
+                raw=data,
+                initial_margin=(
+                    float(initial["total"])
+                    if isinstance(initial, dict) and "total" in initial
+                    else None
+                ),
+            )
         if "total" in payload:
             return OrderMarginResult(total_margin=float(payload["total"]), raw=data)
     if isinstance(payload, list) and payload and "total" in payload[0]:
@@ -516,7 +531,7 @@ class KiteAdapter(BrokerInterface):
     # ── Orders ─────────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _current_order_variety(strict: bool = True) -> str:
+    def _current_order_variety(strict: bool = True, exchange: str = "NSE") -> str:
         """REGULAR during the live session, AMO in the after-market window,
         per config/market_hours.json (src/market/sessions.py — the only place
         those times are defined; weekends are AMO).
@@ -528,7 +543,9 @@ class KiteAdapter(BrokerInterface):
         cancelled was placed under whichever variety was open before the gap,
         so after the close it is REGULAR and before the open it is AMO."""
         now = datetime.now(_IST)
-        variety = sessions.order_variety_at(now)
+        # F&O trades later than equity (15:45 vs 15:30).
+        market = "nse_fo" if exchange.upper() in ("NFO", "BFO") else "nse_equity"
+        variety = sessions.order_variety_at(now, market)
         if variety == sessions.REGULAR:
             return str(KiteConnect.VARIETY_REGULAR)
         if variety == sessions.AMO:
@@ -546,7 +563,7 @@ class KiteAdapter(BrokerInterface):
     async def place_order(self, order: OrderRequest) -> str:
         await self._limiter.acquire("order")
         kite_product = _PRODUCT_TO_KITE.get(order.product, order.product)
-        variety = self._current_order_variety()
+        variety = self._current_order_variety(exchange=order.exchange)
         _log.debug(
             "kite_place_order_received symbol=%s exchange=%s direction=%s qty=%s "
             "product=%s(%s) order_type=%s price=%s variety=%s",

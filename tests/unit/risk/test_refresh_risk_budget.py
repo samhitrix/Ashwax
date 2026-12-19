@@ -23,10 +23,10 @@ def test_refresh_populates_every_segments_rupee_fields() -> None:
     ctx = SimpleNamespace()
     _refresh_options_risk_budget(ctx)
 
-    assert ctx.max_options_daily_loss == pytest.approx(10_000.0)
-    assert ctx.max_options_structure_loss_per_trade == pytest.approx(15_000.0)
-    assert ctx.max_swing_loss_per_trade == pytest.approx(4_000.0)
-    assert ctx.max_swing_shared_risk == pytest.approx(20_000.0)
+    assert ctx.max_options_daily_loss == pytest.approx(20_000.0)  # 1%
+    assert ctx.max_options_structure_loss_per_trade == pytest.approx(20_000.0)  # 1%
+    assert ctx.max_swing_loss_per_trade == pytest.approx(5_000.0)  # 0.25% of 20L
+    assert ctx.max_swing_shared_risk == pytest.approx(60_000.0)  # 3% of 20L
     assert ctx.max_intraday_loss_per_trade == pytest.approx(1_000.0)
     assert ctx.max_intraday_shared_risk == pytest.approx(2_000.0)
     assert ctx.max_intraday_daily_loss == pytest.approx(3_000.0)
@@ -43,4 +43,12 @@ def test_refresh_doubles_every_field_when_equity_doubles() -> None:
     high = vars(ctx)
 
     for key in low:
+        if key == "swing_own_book_slots":  # a position COUNT, not rupees: never scales
+            assert low[key] and high[key] == low[key]
+            continue
+        if isinstance(low[key], dict):  # per-strategy rupee caps (paper own books)
+            assert low[key], key
+            for name, val in low[key].items():
+                assert high[key][name] == pytest.approx(val * 2), (key, name)
+            continue
         assert high[key] == pytest.approx(low[key] * 2), key

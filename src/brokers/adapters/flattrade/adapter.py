@@ -8,14 +8,14 @@ candles via `TPSeries` (intraday) / `EODChartData` (daily). Orders, margin,
 positions, holdings, funds and the order-side normalizers (F3) are below.
 
 Orders (findings A1, A3, A7, C-4, C-6): only LMT / SL-LMT are sent. MARKET becomes a
-marketable LMT off LTP and SL-M an SL-LMT beyond the trigger, both by the protection
-band `flattrade.market_protection_band_pct` in config/execution.json (a risk
-parameter; see orders.py). Before the first order of a session the account's
+marketable LMT off the touch that is then chased (`_chase_market`) and SL-M an SL-LMT
+beyond the trigger, by the protection bands in config/execution.json (risk
+parameters; see orders.py). Before the first order of a session the account's
 enabled price types / products / exchanges are read from `UserDetails` and an order
 the account cannot send raises FlattradeError. An ambiguous transport failure
 (request may have reached Flattrade) on PlaceOrder / ModifyOrder / CancelOrder is
 never retried blindly: the order book / order history is read to learn the truth.
-GTT / OCO stay NotImplementedError (findings A4, UNVERIFIED).
+GTT / OCO are sent (gtt.py) but stay unused by the engine until `gtt_native` is true.
 
 Throughput: `GetQuotes` takes one scrip per call and the non-order bucket is
 40/s and 200/min (findings A1, C-7), so N symbols cost N calls — a 100-leg option
@@ -35,8 +35,8 @@ FlattradeLiveOrdersDisabled before anything is sent until capability_matrix.json
 flattrade.live_orders_verified is flipped to true after a 1-lot live smoke test
 (LIMIT, SL-LMT, MARKET conversion, modify, cancel, SingleOrdHist read) and the
 exchange-approval question (Flattrade terms 2(e)) is settled. Reasons: every field
-is from the findings, not from a live call; MARKET is a marketable LIMIT that can
-come back unfilled while some callers treat MARKET as filled; and the SL-M -> SL-LMT
+is from the findings, not from a live call; a MARKET order can still end cancelled or
+part-filled after the chase while some callers treat MARKET as filled; and the SL-M -> SL-LMT
 conversion has NO gap watchdog (a gap through the band leaves the stop resting
 unfilled; nothing re-prices it - NOT BUILT).
 """
@@ -55,14 +55,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from src.brokers.adapters.flattrade import gtt as gtt_calls
 from src.brokers.adapters.flattrade import normalizer, orders
 from src.brokers.adapters.flattrade.auth import FlattradeAuth
 from src.brokers.adapters.flattrade.client import (
+    BOOK_ENDPOINTS,
     FlattradeError,
     FlattradeSessionExpired,
     FlattradeTransportError,
 )
-from src.brokers.adapters.flattrade.symbols import FlattradeSymbols, Resolved
+from src.brokers.adapters.flattrade.symbols import (
+    DERIVATIVE_EXCHANGES,
+    FlattradeSymbols,
+    Resolved,
+)
 from src.brokers.base import (
     BrokerError,
     BrokerInterface,
@@ -138,14 +144,13 @@ _AMBIGUOUS_CLOCK_SKEW = timedelta(seconds=120)
 # cost 3 general-bucket calls (40/s, 200/min) and ~2 s.
 _AMBIGUOUS_POLLS = 3
 _AMBIGUOUS_POLL_DELAY_S = 1.0
+# A market order is checked after this long, then re-priced, at most this many times: one
+# place + two re-prices + one cancel keeps a four-leg exit well inside 40 orders a minute.
+_CHASE_WAIT_S = 1.0
+_CHASE_REPRICES = 2
 # remarks = <tag prefix>-<8 hex>: the hex is unique per attempt so the order-book
 # lookup can never match an older order that shares a constant tag.
 _REMARKS_UID_LEN = 8
-_GTT_UNVERIFIED = (
-    "Flattrade GTT/OCO is UNVERIFIED (findings A4: x/y leg mapping, trigger direction, "
-    "NFO and product support, SL-LMT legs); supports_gtt() is False - use the manual "
-    "SL/target order pair (capability gtt_fallback)"
-)
 
 
 class FlattradeLiveOrdersDisabled(FlattradeError, NotImplementedError):
@@ -202,6 +207,14 @@ def _unique_remarks(base: str) -> str:
     return f"{base[:keep]}-{uid}" if base else uid
 
 
+def _order_remarks(tag: str, order_type: str) -> str:
+    """The unique order tag; an SL-M also carries the stop-market mark (see orders.py)."""
+    if order_type == "SL-M":
+        keep = orders.REMARKS_MAX - _REMARKS_UID_LEN - 1 - len(orders.STOP_MARKET_MARK)
+        tag = f"{tag[:keep]}{orders.STOP_MARKET_MARK}"
+    return _unique_remarks(tag)
+
+
 def _order_variety(now: datetime) -> str:
     """REGULAR / AMO / CLOSED from config/market_hours.json (the Kite/Angel source)."""
     return sessions.order_variety_at(now)
@@ -211,7 +224,7 @@ def _epoch(dt: datetime) -> str:
     return str(int(dt.timestamp()))
 
 
-_BOOK_ENDPOINTS = frozenset({"PositionBook", "OrderBook", "TradeBook", "Holdings"})
+_BOOK_ENDPOINTS = BOOK_ENDPOINTS
 
 
 def _is_no_data(exc: FlattradeError, endpoint: str) -> bool:
@@ -263,6 +276,7 @@ class FlattradeAdapter(BrokerInterface):
         symbols: FlattradeSymbols | None = None,
         max_concurrent_quotes: int = _DEFAULT_QUOTE_CONCURRENCY,
         protection_band: float | None = None,
+        option_band: float | None = None,
     ) -> None:
         """`protection_band` overrides config/execution.json
         `flattrade.market_protection_band_pct` (a fraction; invalid values raise)."""
@@ -272,6 +286,16 @@ class FlattradeAdapter(BrokerInterface):
                 orders.validate_band(protection_band)
                 if protection_band is not None
                 else orders.load_protection_band()
+            )
+        )
+        self._option_band = Decimal(
+            str(
+                orders.validate_band(option_band)
+                if option_band is not None
+                else orders.load_protection_band(
+                    key="option_market_protection_band_pct",
+                    default=orders.DEFAULT_OPTION_BAND,
+                )
             )
         )
         self._ticks: dict[tuple[str, str], Decimal] = {}
@@ -423,6 +447,29 @@ class FlattradeAdapter(BrokerInterface):
         resolved = {sym: await self._symbols.resolve(sym) for sym in symbols}
         quotes = await self._quotes(resolved)
         return {sym: normalizer.to_float(q.get("lp")) for sym, q in quotes.items()}
+
+    async def get_quote(self, symbols: list[str]) -> dict[str, Any]:
+        """Kite quote() shape (last_price, ohlc with the previous session's close in
+        `close`, volume, oi), keyed as passed. A reply without a previous close carries
+        no `ohlc`: it is unknown, never invented."""
+        resolved = {sym: await self._symbols.resolve(sym) for sym in symbols}
+        out: dict[str, Any] = {}
+        for sym, q in (await self._quotes(resolved)).items():
+            row: dict[str, Any] = {
+                "last_price": normalizer.to_float(q.get("lp")),
+                "volume": int(normalizer.to_float(q.get("v"))),
+                "oi": int(normalizer.to_float(q.get("oi"))),
+            }
+            previous_close = normalizer.to_float(q.get("c"))
+            if previous_close > 0:
+                row["ohlc"] = {
+                    "open": normalizer.to_float(q.get("o")),
+                    "high": normalizer.to_float(q.get("h")),
+                    "low": normalizer.to_float(q.get("l")),
+                    "close": previous_close,
+                }
+            out[sym] = row
+        return out
 
     async def get_depth(self, symbol: str) -> MarketDepth:
         """Best-5 depth from `GetQuotes` (`bp1..5/bq1..5/sp1..5/sq1..5`, `lp`, `ltt`)."""
@@ -614,7 +661,8 @@ class FlattradeAdapter(BrokerInterface):
         if otype == "LIMIT":
             prc = orders.round_to_tick(price, tick, "down" if buy else "up")
         elif quote is not None:  # MARKET
-            prc = self._marketable_price(quote, buy, tick, order.symbol)
+            band = self._base_band(resolved.exchange, resolved.tradingsymbol)
+            prc = self._marketable_price(quote, buy, tick, order.symbol, band)
         else:
             trg = orders.round_to_tick(order.trigger_price or 0.0, tick, "nearest")
             if otype == "SL":
@@ -632,8 +680,13 @@ class FlattradeAdapter(BrokerInterface):
         fields["prc"] = orders.fmt(prc)
         return fields
 
+    def _base_band(self, exchange: str, tradingsymbol: str) -> Decimal:
+        """Options get their own, wider band (`option_market_protection_band_pct`)."""
+        option = exchange in DERIVATIVE_EXCHANGES and not tradingsymbol.endswith(("F", "FUT"))
+        return self._option_band if option else self._band
+
     def _marketable_price(
-        self, quote: dict[str, Any], buy: bool, tick: Decimal, symbol: str
+        self, quote: dict[str, Any], buy: bool, tick: Decimal, symbol: str, band: Decimal
     ) -> Decimal:
         """MARKET -> marketable limit priced off the opposite side of the touch.
 
@@ -649,14 +702,14 @@ class FlattradeAdapter(BrokerInterface):
         if buy:
             ask = Decimal(str(normalizer.to_float(quote.get("sp1"))))
             ref = max(ltp, ask)
-            price = orders.round_to_tick(ref * (1 + self._band), tick, "up")
+            price = orders.round_to_tick(ref * (1 + band), tick, "up")
             upper = orders.parse_tick(quote.get("uc"))
             if upper is not None and price > upper:
                 price = orders.round_to_tick(upper, tick, "down")
         else:
             bid = Decimal(str(normalizer.to_float(quote.get("bp1"))))
             ref = min(ltp, bid) if bid > 0 else ltp
-            price = max(orders.round_to_tick(ref * (1 - self._band), tick, "down"), tick)
+            price = max(orders.round_to_tick(ref * (1 - band), tick, "down"), tick)
             lower = orders.parse_tick(quote.get("lc"))
             if lower is not None and price < lower:
                 price = orders.round_to_tick(lower, tick, "up")
@@ -665,9 +718,9 @@ class FlattradeAdapter(BrokerInterface):
     async def place_order(self, order: OrderRequest) -> str:
         """PlaceOrder -> `norenordno`.
 
-        MARKET is sent as an IOC marketable LIMIT in the regular session (fills now or
-        is cancelled - check the fill, it is NOT guaranteed); an AMO keeps the
-        requested validity. `remarks` is the tag prefix plus a per-attempt unique id.
+        MARKET is sent as a marketable LIMIT and chased (`_chase_market`) in the regular
+        session: this returns once it has filled, or been cancelled unfilled - check
+        the order's filled quantity. An AMO keeps the requested validity. `remarks` is the tag prefix plus a per-attempt unique id.
 
         Raises:
             FlattradeLiveOrdersDisabled: capability live_orders_verified is false
@@ -690,12 +743,12 @@ class FlattradeAdapter(BrokerInterface):
         await self._ensure_enabled(prctyp, prd, exch)
         ret = order.validity.upper()
         if otype == "MARKET" and variety == sessions.REGULAR:
-            ret = "IOC"  # a "market" order must never rest on the book as a limit
+            ret = "DAY"  # chased below, and cancelled if it still will not fill
         payload: dict[str, Any] = {
             **await self._order_fields(order),
             "dscqty": "0",
             "ret": ret,
-            "remarks": _unique_remarks(order.tag or order.agent_trade_id),
+            "remarks": _order_remarks(order.tag or order.agent_trade_id, otype),
             "ordersource": "API",
         }
         if variety == sessions.AMO:
@@ -726,7 +779,60 @@ class FlattradeAdapter(BrokerInterface):
             if not order_id:
                 raise FlattradeError(f"PlaceOrder: Ok reply without norenordno for {order.symbol}")
         self._placed_ids.add(order_id)
+        if otype == "MARKET" and variety == sessions.REGULAR:
+            await self._chase_market(order_id, payload)
         return order_id
+
+    async def _settled(self, order_id: str) -> bool:
+        """True once the order is filled, rejected or cancelled (False if unreadable)."""
+        await asyncio.sleep(_CHASE_WAIT_S)
+        try:
+            row = self._latest(await self._history(order_id))
+        except Exception as exc:  # noqa: BLE001 -- the order is out: never raise past here
+            _log.warning("flattrade_market_status_unread norenordno=%s err=%s", order_id, exc)
+            return False
+        return normalizer.normalize_status(row.get("status")) in normalizer.TERMINAL_STATUSES
+
+    async def _chase_market(self, order_id: str, sent: dict[str, Any]) -> None:
+        """Make a marketable limit behave like a market order.
+
+        The SAME order is re-priced with a doubling band until it fills, so nothing can
+        be bought or sold twice. After _CHASE_REPRICES the rest is cancelled (never
+        left resting) and logged as an error. Never raises: the caller must get the id.
+        """
+        exch, tsym, buy = sent["exch"], sent["tsym"], sent["trantype"] == "B"
+        for step in range(1, _CHASE_REPRICES + 1):
+            if await self._settled(order_id):
+                return
+            try:
+                resolved = await self._symbols.resolve(f"{exch}:{tsym}")
+                quote = await self._quote(resolved)
+                tick = await self._tick(resolved)
+                base = self._base_band(exch, tsym)
+                band = min(base * 2**step, Decimal(str(orders.MAX_PROTECTION_BAND)))
+                price = self._marketable_price(quote, buy, tick, tsym, band)
+                await self.modify_order(order_id, {"price": float(price)})
+            except Exception as exc:  # noqa: BLE001 -- a fill in between rejects the modify
+                _log.warning("flattrade_market_reprice_failed norenordno=%s err=%s", order_id, exc)
+        if await self._settled(order_id):
+            return
+        _log.error(
+            "flattrade_market_unfilled norenordno=%s tsym=%s qty=%s reprices=%d - cancelling "
+            "the rest; check the filled quantity",
+            order_id,
+            tsym,
+            sent["qty"],
+            _CHASE_REPRICES,
+        )
+        try:
+            await self.cancel_order(order_id)
+        except Exception as exc:  # noqa: BLE001
+            _log.error(
+                "flattrade_market_cancel_failed norenordno=%s err=%s - the order may still be "
+                "resting at the broker",
+                order_id,
+                exc,
+            )
 
     async def _resolve_ambiguous_place(
         self, payload: dict[str, Any], since: datetime, exc: FlattradeTransportError
@@ -810,6 +916,40 @@ class FlattradeAdapter(BrokerInterface):
             if earliest <= entered <= latest:
                 candidates.append(oid)
         return candidates
+
+    async def chase_triggered_stops(self) -> list[str]:
+        """Finish stop-market orders that triggered but did not fill; returns their ids.
+
+        Flattrade holds an SL-M as a stop-limit, which a gap can leave resting. Each
+        call re-prices such an order to the current market with twice the band. It is
+        never cancelled: that would leave the position with no stop at all.
+        """
+        if not _CAPS.get("live_orders_verified", False):
+            return []
+        if _order_variety(_now()) != sessions.REGULAR:
+            return []
+        stuck: list[str] = []
+        for row in await self._book("OrderBook", {}):
+            status = " ".join(str(row.get("status") or "").replace("_", " ").upper().split())
+            if status != "OPEN" or not orders.is_stop_market(row.get("remarks")):
+                continue
+            order_id = str(row.get("norenordno") or "")
+            exch, tsym = str(row.get("exch") or ""), str(row.get("tsym") or "")
+            buy = str(row.get("trantype") or "").upper() == "B"
+            stuck.append(order_id)
+            _log.error("flattrade_stop_triggered_unfilled norenordno=%s tsym=%s", order_id, tsym)
+            try:
+                resolved = await self._symbols.resolve(f"{exch}:{tsym}")
+                quote = await self._quote(resolved)
+                tick = await self._tick(resolved)
+                band = min(
+                    self._base_band(exch, tsym) * 2, Decimal(str(orders.MAX_PROTECTION_BAND))
+                )
+                price = self._marketable_price(quote, buy, tick, tsym, band)
+                await self.modify_order(order_id, {"order_type": "LIMIT", "price": float(price)})
+            except Exception as exc:  # noqa: BLE001 -- retried on the next pass
+                _log.error("flattrade_stop_reprice_failed norenordno=%s err=%s", order_id, exc)
+        return stuck
 
     async def _book(self, endpoint: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
         """A list endpoint: array -> rows; `"No Data"` -> []; any other shape raises."""
@@ -1004,26 +1144,42 @@ class FlattradeAdapter(BrokerInterface):
 
     async def get_order_status(self, order_id: str) -> Order:
         """Current state from SingleOrdHist (see _latest); unknown order -> KeyError."""
-        return normalizer.normalize_order(self._latest(await self._history(order_id)))
+        (row,) = await self._kite_named([self._latest(await self._history(order_id))])
+        return normalizer.normalize_order(row)
+
+    async def _kite_named(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Rows with derivative `tsym` rewritten to the system's (Kite) name.
+
+        Reconciliation matches positions by name, so a book that cannot be translated
+        raises instead of passing Flattrade's spelling upwards.
+        """
+        for exchange in {str(r.get("exch") or "").upper() for r in rows} & DERIVATIVE_EXCHANGES:
+            if not await self._symbols.load(exchange):
+                raise FlattradeError(
+                    f"{exchange} contract names unavailable (scrip master not loaded)"
+                )
+        return [
+            {**r, "tsym": self._symbols.canonical(str(r.get("exch")).upper(), str(r.get("tsym")))}
+            for r in rows
+        ]
 
     async def get_all_orders(self) -> list[Order]:
         """Today's OrderBook; "No Data" -> []."""
-        return [normalizer.normalize_order(r) for r in await self._book("OrderBook", {})]
+        rows = await self._kite_named(await self._book("OrderBook", {}))
+        return [normalizer.normalize_order(r) for r in rows]
 
     async def get_trades(self, order_id: str) -> list[Fill]:
         """TradeBook fills of one order (`fillshares`/partials appear as several rows)."""
-        rows = await self._book("TradeBook", {})
+        rows = await self._kite_named(await self._book("TradeBook", {}))
         return [normalizer.normalize_fill(r) for r in rows if str(r.get("norenordno")) == order_id]
 
     async def get_order_margin(self, orders_: list[OrderRequest]) -> OrderMarginResult:
         """GetBasketMargin: the first order's fields at top level plus `basketlists`
         for the rest; `marginused` -> total_margin, per_leg [], raw = the reply.
 
-        GATED: raises NotImplementedError (before any validation or request) unless
-        capability_matrix.json flattrade.margin_api_verified is true (default false).
-        UNVERIFIED (findings C-9): whether the basket figure nets the hedge benefit
-        of a credit spread, and whether a non-empty `remarks` can accompany a usable
-        figure - any `remarks` is treated as a rejection here.
+        GATED on capability flattrade.margin_api_verified. Checked live earlier a
+        hedge is netted and the figure is higher than Kite's for the same legs. Any
+        `remarks` is treated as a rejection here.
         """
         if not _CAPS.get("margin_api_verified", False):
             raise NotImplementedError(
@@ -1051,7 +1207,8 @@ class FlattradeAdapter(BrokerInterface):
 
     async def get_positions(self) -> list[Position]:
         """PositionBook (array, or "No Data" -> []); `lp` and MTM come in the rows."""
-        return [normalizer.normalize_position(r) for r in await self._book("PositionBook", {})]
+        rows = await self._kite_named(await self._book("PositionBook", {}))
+        return [normalizer.normalize_position(r) for r in rows]
 
     async def get_holdings(self) -> list[Holding]:
         """Holdings (`prd: "C"`), priced with one GetQuotes per holding (the reply has
@@ -1093,19 +1250,106 @@ class FlattradeAdapter(BrokerInterface):
         except ValueError as exc:
             raise FlattradeError(f"Limits: {exc}") from exc
 
-    # ── Protected orders: GTT / OCO UNVERIFIED (findings A4) ──────────────────
+    # ── Resting stop / target triggers (GTT, OCO): see gtt.py ──────────────────
+    #
+    # These work whenever live orders are on, so the live test can prove them; the
+    # engine only uses them once capability `gtt_native` is true (supports_gtt).
 
     async def place_gtt(self, gtt: GTTRequest) -> str:
-        raise NotImplementedError(_GTT_UNVERIFIED)
+        """Rest a stop (and target) at the broker; returns the alert id. NSE, exits by
+        SELL and takes LIMIT legs only, exactly as KiteAdapter.place_gtt does."""
+        _require_live_orders("place_gtt")
+        if gtt.sl_order_type.upper() != "LIMIT":
+            raise ValueError(f"GTT leg order_type must be LIMIT, got {gtt.sl_order_type!r}")
+        prd = orders.PRODUCT_TO_FT.get(gtt.product.upper())
+        if prd is None:
+            raise ValueError(f"Flattrade product {gtt.product!r} not supported")
+        resolved = await self._symbols.resolve(f"NSE:{gtt.symbol}")
+        price = await self._price_text(resolved)
+        remarks = _unique_remarks(gtt.agent_trade_id)
+        stop_price = price(gtt.sl_price if gtt.sl_price is not None else gtt.sl_trigger)
+        if gtt.gtt_type == "TWO_LEG" and gtt.target_trigger is not None:
+            legs = [
+                gtt_calls.leg_params(
+                    tsym=resolved.tradingsymbol,
+                    exch=resolved.exchange,
+                    qty=gtt.quantity,
+                    prd=prd,
+                    price=leg_price,
+                    uid=self._client.user_id,
+                    remarks=remarks,
+                )
+                for leg_price in (
+                    price(gtt.target_price or gtt.target_trigger),
+                    stop_price,
+                )
+            ]
+            endpoint = "PlaceOCOOrder"
+            body = gtt_calls.oco_payload(
+                tsym=resolved.tradingsymbol,
+                exch=resolved.exchange,
+                target_trigger=price(gtt.target_trigger),
+                stop_trigger=price(gtt.sl_trigger),
+                target_leg=legs[0],
+                stop_leg=legs[1],
+                remarks=remarks,
+            )
+        else:
+            endpoint = "PlaceGTTOrder"
+            body = gtt_calls.single_payload(
+                tsym=resolved.tradingsymbol,
+                exch=resolved.exchange,
+                qty=gtt.quantity,
+                prd=prd,
+                trigger=price(gtt.sl_trigger),
+                price=stop_price,
+                remarks=remarks,
+            )
+        reply = await self._client.call(endpoint, body)
+        gtt_id = gtt_calls.alert_id(reply) if isinstance(reply, dict) else ""
+        if not gtt_id:
+            raise FlattradeError(f"{endpoint}: Ok reply without an alert id for {gtt.symbol}")
+        _log.info("flattrade_gtt_placed al_id=%s symbol=%s call=%s", gtt_id, gtt.symbol, endpoint)
+        return gtt_id
 
     async def modify_gtt(self, gtt_id: str, params: dict[str, Any]) -> str:
-        raise NotImplementedError(_GTT_UNVERIFIED)
+        """Move a pending trigger (sl_trigger, target_trigger, quantity)."""
+        _require_live_orders("modify_gtt")
+        row = await self._pending_gtt(gtt_id)
+        symbol = str(gtt_calls.lower_keys(row).get("tsym"))
+        resolved = await self._symbols.resolve(f"NSE:{symbol}")
+        endpoint, body = gtt_calls.amended(row, params, await self._price_text(resolved))
+        await self._client.call(endpoint, body)
+        return gtt_id
 
     async def cancel_gtt(self, gtt_id: str) -> bool:
-        raise NotImplementedError(_GTT_UNVERIFIED)
+        _require_live_orders("cancel_gtt")
+        row = await self._pending_gtt(gtt_id)
+        endpoint = "CancelOCOOrder" if gtt_calls.is_oco(row) else "CancelGTTOrder"
+        await self._client.call(endpoint, {"al_id": gtt_id})
+        return True
 
     async def get_all_gtts(self) -> list[GTTOrder]:
-        raise NotImplementedError(_GTT_UNVERIFIED)
+        """Pending triggers; "No Data" -> []. Any other failure raises."""
+        return [
+            gtt_calls.parse_pending(
+                row,
+                normalizer.canonical_symbol(
+                    gtt_calls.lower_keys(row).get("exch"), gtt_calls.lower_keys(row).get("tsym")
+                ),
+            )
+            for row in await self._book("GetPendingGTTOrder", {})
+        ]
+
+    async def _pending_gtt(self, gtt_id: str) -> dict[str, Any]:
+        for row in await self._book("GetPendingGTTOrder", {}):
+            if gtt_calls.alert_id(row) == str(gtt_id):
+                return row
+        raise KeyError(f"GTT {gtt_id!r} not found at broker")
+
+    async def _price_text(self, resolved: Resolved) -> Callable[[float], str]:
+        tick = await self._tick(resolved)
+        return lambda value: orders.fmt(orders.round_to_tick(value, tick, "nearest"))
 
     # ── Capability flags ───────────────────────────────────────────────────────
 

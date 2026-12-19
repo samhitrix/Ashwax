@@ -86,12 +86,48 @@ def compute_breakevens(
     ]
 
 
+def compute_payoff(
+    legs: list[dict[str, Any]],
+    booked: float = 0.0,
+    spot: float | None = None,
+    strategy_type: str = "",
+) -> list[dict[str, float]]:
+    """P&L at expiry of the open legs plus what is already booked, as {"price", "pnl"}.
+
+    The curve is straight between strikes, so the strikes, the spot and two end points
+    describe it exactly. Empty when it would mislead: no legs, a non-option leg, or a
+    calendar/diagonal (its legs do not expire together).
+    """
+    if not legs or "calendar" in strategy_type or "diagonal" in strategy_type:
+        return []
+    if any(str(leg.get("instrument_type", "")).upper() not in ("CE", "PE") for leg in legs):
+        return []
+
+    def pnl(price: float) -> float:
+        total = booked
+        for leg in legs:
+            strike = float(leg.get("strike") or 0)
+            call = str(leg.get("instrument_type", "")).upper() == "CE"
+            intrinsic = max(price - strike if call else strike - price, 0.0)
+            sign = 1.0 if leg.get("direction") == "BUY" else -1.0
+            qty = int(leg.get("lots") or 0) * int(leg.get("lot_size") or 0)
+            total += sign * (intrinsic - float(leg.get("premium") or 0)) * qty
+        return total
+
+    kinks = [float(leg.get("strike") or 0) for leg in legs]
+    if spot:
+        kinks.append(spot)
+    prices = sorted({min(kinks) * 0.95, *kinks, max(kinks) * 1.05})
+    return [{"price": round(p, 2), "pnl": round(pnl(p), 2)} for p in prices]
+
+
 def compute_exit_levels(
     strategy_type: str,
     legs: list[dict[str, Any]],
     net_credit: float,
     max_profit: float,
     entry_margin: float | None,
+    meta: dict[str, Any] | None = None,
 ) -> dict[str, float | None]:
     """Rupee P&L at which the desk auto-exits (target) and stops out (stop, a positive
     loss magnitude), for the dashboard. Reads the SAME config accessors and applies the SAME
@@ -105,11 +141,13 @@ def compute_exit_levels(
     from src.options import seller_settings
     from src.options.short_premium import (
         EXPIRY_STRANGLE_TYPE,
+        INSTANCE_TYPES,
         SHORT_PREMIUM2_TYPE,
         SHORT_PREMIUM_TYPE,
         load_cfg,
         load_cfg2,
         load_expiry_cfg,
+        load_instance_cfg,
     )
 
     credit = abs(net_credit)
@@ -119,10 +157,14 @@ def compute_exit_levels(
     # The expiry-day strategy is a per-leg-stop strangle (short_premium engine) when its config says so,
     # else the legacy butterfly with a credit-multiple stop (branch below).
     is_strangle = strategy_type == EXPIRY_STRANGLE_TYPE and load_expiry_cfg() is not None
-    if strategy_type in (SHORT_PREMIUM_TYPE, SHORT_PREMIUM2_TYPE) or is_strangle:
-        cfg = {SHORT_PREMIUM_TYPE: load_cfg, SHORT_PREMIUM2_TYPE: load_cfg2}.get(
-            strategy_type, load_expiry_cfg
-        )()
+    if strategy_type in (SHORT_PREMIUM_TYPE, SHORT_PREMIUM2_TYPE, *INSTANCE_TYPES) or is_strangle:
+        cfg = (
+            load_instance_cfg(strategy_type)
+            if strategy_type in INSTANCE_TYPES
+            else {SHORT_PREMIUM_TYPE: load_cfg, SHORT_PREMIUM2_TYPE: load_cfg2}.get(
+                strategy_type, load_expiry_cfg
+            )()
+        )
         if cfg is not None:
             # Same rule as short_premium._check_target: measured on the legs still open (all of them,
             # until one is stopped out -- then the target shrinks to what the remaining legs can earn).
@@ -144,6 +186,17 @@ def compute_exit_levels(
                 for leg in legs
                 if leg.get("direction") == "SELL"
             )
+            # Total-MTM exits (per lot x lots, same as short_premium.mtm_meta): the nearer one wins.
+            lots = max((int(leg.get("lots") or 0) for leg in legs), default=0)
+            if cfg.mtm_target_per_lot > 0 and lots > 0:
+                target = cfg.mtm_target_per_lot * lots
+            if cfg.mtm_stop_loss_per_lot > 0 and lots > 0:
+                mtm_stop = cfg.mtm_stop_loss_per_lot * lots
+                stop = min(stop, mtm_stop) if stop else mtm_stop
+    elif strategy_type == "nifty_weekly_iron_condor":
+        # SellerDesk._manage_weekly_iron_condor: no take-profit; closes when cost-to-close reaches the
+        # stop cost stored at entry, i.e. a loss of that cost minus the credit booked.
+        stop = float((meta or {}).get("stop_cost_rupees") or 0.0) - credit
     elif strategy_type == "options_expiry_day":
         block = seller_settings.expiry_day()
         target = float(block.get("profit_target_pct", 50)) / 100.0 * credit

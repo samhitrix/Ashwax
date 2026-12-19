@@ -17,6 +17,79 @@
       "_note": "Details removed from the public copy.",
       "close_position_ids": []
     },
+    "options_daily_book_profit_exit": {
+      "_note": "Details removed from the public copy.",
+      "_mode_options": "Details removed from the public copy.",
+      "_target_pct_of_margin_options": "Details removed from the public copy.",
+      "_shadow_levels_pct_note": "Details removed from the public copy.",
+      "live": {
+        "enabled": true,
+        "mode": "shadow",
+        "target_pct_of_margin": 1
+      },
+      "paper": {
+        "enabled": true,
+        "mode": "shadow",
+        "target_pct_of_margin": 1
+      },
+      "shadow_levels_pct": [
+        0.25,
+        0.5,
+        0.6,
+        0.75,
+        0.8,
+        0.85,
+        0.9,
+        0.95,
+        1,
+        1.25,
+        1.5,
+        1.75,
+        2
+      ],
+      "giveback_lock_shadow": {
+        "_note": "Details removed from the public copy.",
+        "_decision_rule": "Details removed from the public copy.",
+        "enabled": true,
+        "arm_pct_of_margin": [
+          0.25,
+          0.5,
+          0.75
+        ],
+        "giveback_pct_of_peak": [
+          30,
+          50
+        ]
+      }
+    },
+    "giveback_shadow_multiday": {
+      "_note": "Details removed from the public copy.",
+      "_decision_rule": "Details removed from the public copy.",
+      "enabled": true,
+      "arm_pct_of_max_profit": [
+        25,
+        35
+      ],
+      "giveback_pct_of_peak": [
+        40,
+        60
+      ]
+    },
+    "desk_book_levels": {
+      "_note": "Details removed from the public copy.",
+      "enabled": true,
+      "levels_pct_of_max_profit": [
+        10,
+        20,
+        30,
+        40,
+        50,
+        60,
+        70,
+        80,
+        90
+      ]
+    },
     "strategies": {
       "bull_put_spread": {
         "enabled": true
@@ -239,12 +312,51 @@
       "sl_pct_ce": 40,
       "sl_pct_pe": 40,
       "_smart_sl_note": "Details removed from the public copy.",
-      "smart_sl": true,
+      "_smart_sl_2026_12_08": "Details removed from the public copy.",
+      "_smart_sl_options": [
+        false,
+        true
+      ],
+      "smart_sl": false,
       "smart_sl_confirm_seconds": 60,
       "smart_sl_hard_multiple": 1.5,
       "smart_sl_hard_confirm_seconds": 0,
       "smart_sl_cap_multiple": 2.5,
-      "leg_telemetry": false,
+      "_leg_telemetry_2026_12_08": "Details removed from the public copy.",
+      "_leg_telemetry_options": [
+        false,
+        true
+      ],
+      "leg_telemetry": true,
+      "_sl_to_cost_note": "Details removed from the public copy.",
+      "_sl_to_cost_after_first_stop_options": [
+        false,
+        true
+      ],
+      "sl_to_cost_after_first_stop": false,
+      "_survivor_exit_note": "Details removed from the public copy.",
+      "_survivor_ratchet_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_ratchet": "record",
+      "_survivor_breakeven_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_breakeven": "record",
+      "_exchange_stop_note": "Details removed from the public copy.",
+      "_exchange_stop_options": [
+        false,
+        true
+      ],
+      "exchange_stop": false,
+      "_exchange_stop_limit_buffer_pct_options": "Details removed from the public copy.",
+      "exchange_stop_limit_buffer_pct": 7,
+      "_exchange_stop_rescue_seconds_options": "1..10",
+      "exchange_stop_rescue_seconds": 2,
       "target_pct": 0,
       "lots": 5,
       "strangle_wing_points": 0,
@@ -257,7 +369,8 @@
       "exit_by": "15:20",
       "profit_target_pct": 50,
       "stop_loss_credit_multiple": 2.0,
-      "max_lots": 1,
+      "_min_lots_rule": "Details removed from the public copy.",
+      "max_lots": 2,
       "skip_greeks_budget": true
     },
     "options_intraday_short_premium": {
@@ -268,9 +381,7 @@
       "entry_time": "10:30",
       "entry_grace_minutes": 60,
       "exit_time": "15:01",
-      "skip_weekdays": [
-        "Wed"
-      ],
+      "skip_weekdays": [],
       "ce_offset_points": 150,
       "pe_offset_points": -150,
       "sl_pct": 23,
@@ -281,6 +392,36 @@
       "smart_sl_hard_confirm_seconds": 0,
       "smart_sl_cap_multiple": 2.5,
       "leg_telemetry": true,
+      "_sl_to_cost_note": "Details removed from the public copy.",
+      "_sl_to_cost_after_first_stop_options": [
+        false,
+        true
+      ],
+      "_sl_to_cost_off_2026_12_07": "Details removed from the public copy.",
+      "sl_to_cost_after_first_stop": false,
+      "_survivor_exit_note": "Details removed from the public copy.",
+      "_survivor_ratchet_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_ratchet": "on",
+      "_survivor_breakeven_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_breakeven": "on",
+      "_exchange_stop_note": "Details removed from the public copy.",
+      "_exchange_stop_options": [
+        false,
+        true
+      ],
+      "exchange_stop": false,
+      "_exchange_stop_limit_buffer_pct_options": "Details removed from the public copy.",
+      "exchange_stop_limit_buffer_pct": 7,
+      "_exchange_stop_rescue_seconds_options": "1..10",
+      "exchange_stop_rescue_seconds": 2,
       "target_pct": 50,
       "lots": 5,
       "max_lots": 10,
@@ -304,22 +445,56 @@
       "entry_time": "10:32",
       "entry_grace_minutes": 60,
       "exit_time": "15:10",
-      "skip_weekdays": [
-        "Wed"
-      ],
+      "skip_weekdays": [],
       "ce_offset_points": 0,
       "pe_offset_points": 0,
       "sl_pct": 50,
       "_smart_sl_note": "Details removed from the public copy.",
-      "smart_sl": true,
+      "_smart_sl_decision_2026_12_13": "Details removed from the public copy.",
+      "_smart_sl_options": [
+        false,
+        true
+      ],
+      "smart_sl": false,
       "smart_sl_confirm_seconds": 60,
       "smart_sl_hard_multiple": 1.5,
       "smart_sl_hard_confirm_seconds": 0,
       "smart_sl_cap_multiple": 2.5,
       "leg_telemetry": true,
+      "_sl_to_cost_note": "Details removed from the public copy.",
+      "_sl_to_cost_after_first_stop_options": [
+        false,
+        true
+      ],
+      "sl_to_cost_after_first_stop": true,
+      "_survivor_exit_note": "Details removed from the public copy.",
+      "_survivor_ratchet_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_ratchet": "record",
+      "_survivor_breakeven_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "_survivor_breakeven_on_2026_12_15": "Details removed from the public copy.",
+      "survivor_breakeven": "on",
+      "_exchange_stop_note": "Details removed from the public copy.",
+      "_exchange_stop_options": [
+        false,
+        true
+      ],
+      "exchange_stop": false,
+      "_exchange_stop_limit_buffer_pct_options": "Details removed from the public copy.",
+      "exchange_stop_limit_buffer_pct": 7,
+      "_exchange_stop_rescue_seconds_options": "1..10",
+      "exchange_stop_rescue_seconds": 2,
       "target_pct": 0,
-      "lots": 1,
-      "max_lots": 1,
+      "_min_lots_rule": "Details removed from the public copy.",
+      "lots": 2,
+      "max_lots": 2,
       "risk_fraction_of_daily_cap": 0.8,
       "wing_points": 0,
       "allow_naked": true,
@@ -332,9 +507,198 @@
       "respect_event_blackout": false,
       "llm_shadow": true
     },
+    "options_intraday_sensex_straddle": {
+      "_note": "Details removed from the public copy.",
+      "enabled": true,
+      "registry_name": "options_intraday_sensex_straddle",
+      "underlying": "SENSEX",
+      "entry_time": "09:18",
+      "entry_grace_minutes": 10,
+      "exit_time": "15:10",
+      "skip_weekdays": [],
+      "ce_offset_points": 0,
+      "pe_offset_points": 0,
+      "sl_pct": 50,
+      "smart_sl": false,
+      "_sl_to_cost_note": "Details removed from the public copy.",
+      "_sl_to_cost_after_first_stop_options": [
+        false,
+        true
+      ],
+      "sl_to_cost_after_first_stop": true,
+      "_sl_to_cost_on_2026_12_17": "Details removed from the public copy.",
+      "_survivor_exit_note": "Details removed from the public copy.",
+      "_survivor_ratchet_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_ratchet": "record",
+      "_survivor_breakeven_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_breakeven": "record",
+      "_exchange_stop_note": "Details removed from the public copy.",
+      "_exchange_stop_options": [
+        false,
+        true
+      ],
+      "exchange_stop": false,
+      "_exchange_stop_limit_buffer_pct_options": "Details removed from the public copy.",
+      "exchange_stop_limit_buffer_pct": 7,
+      "_exchange_stop_rescue_seconds_options": "1..10",
+      "exchange_stop_rescue_seconds": 2,
+      "target_pct": 0,
+      "mtm_target_per_lot": 15000,
+      "mtm_stop_loss_per_lot": 8000,
+      "lock_trigger_per_lot": 1500,
+      "lock_profit_per_lot": 0,
+      "trail_step_per_lot": 500,
+      "trail_profit_per_lot": 500,
+      "lots": 2,
+      "max_lots": 10,
+      "risk_fraction_of_daily_cap": 0.8,
+      "wing_points": 0,
+      "allow_naked": true,
+      "min_leg_premium": 0,
+      "min_oi": 500,
+      "min_volume": 200,
+      "max_spread_pct": 15,
+      "max_spread_points": 0.3,
+      "poll_seconds": 10,
+      "respect_event_blackout": false,
+      "leg_telemetry": true,
+      "llm_shadow": true
+    },
+    "options_intraday_nifty_straddle": {
+      "_note": "Details removed from the public copy.",
+      "enabled": true,
+      "registry_name": "options_intraday_nifty_straddle",
+      "underlying": "NIFTY",
+      "entry_time": "09:18",
+      "entry_grace_minutes": 10,
+      "exit_time": "14:45",
+      "skip_weekdays": [],
+      "ce_offset_points": 0,
+      "pe_offset_points": 0,
+      "sl_pct": 50,
+      "smart_sl": false,
+      "_sl_to_cost_note": "Details removed from the public copy.",
+      "_sl_to_cost_after_first_stop_options": [
+        false,
+        true
+      ],
+      "sl_to_cost_after_first_stop": false,
+      "_survivor_exit_note": "Details removed from the public copy.",
+      "_survivor_ratchet_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_ratchet": "record",
+      "_survivor_breakeven_options": [
+        "off",
+        "record",
+        "on"
+      ],
+      "survivor_breakeven": "record",
+      "_exchange_stop_note": "Details removed from the public copy.",
+      "_exchange_stop_options": [
+        false,
+        true
+      ],
+      "exchange_stop": false,
+      "_exchange_stop_limit_buffer_pct_options": "Details removed from the public copy.",
+      "exchange_stop_limit_buffer_pct": 7,
+      "_exchange_stop_rescue_seconds_options": "1..10",
+      "exchange_stop_rescue_seconds": 2,
+      "target_pct": 0,
+      "mtm_target_per_lot": 15000,
+      "mtm_stop_loss_per_lot": 6000,
+      "lock_trigger_per_lot": 1500,
+      "lock_profit_per_lot": 0,
+      "trail_step_per_lot": 500,
+      "trail_profit_per_lot": 500,
+      "lots": 2,
+      "max_lots": 10,
+      "risk_fraction_of_daily_cap": 0.8,
+      "wing_points": 0,
+      "allow_naked": true,
+      "min_leg_premium": 0,
+      "min_oi": 500,
+      "min_volume": 200,
+      "max_spread_pct": 15,
+      "max_spread_points": 0.3,
+      "poll_seconds": 10,
+      "respect_event_blackout": false,
+      "leg_telemetry": true,
+      "llm_shadow": true
+    },
+    "options_trend_call_buyer": {
+      "_note": "Details removed from the public copy.",
+      "enabled": true,
+      "registry_name": "options_trend_call_buyer",
+      "underlyings": [
+        "NIFTY",
+        "BANKNIFTY",
+        "SENSEX"
+      ],
+      "lots": 2,
+      "premium_pct": 1.0,
+      "supertrend_period": 10,
+      "supertrend_multiplier": 3.0,
+      "rsi_period": 14,
+      "rsi_above": 70,
+      "bollinger_period": 20,
+      "bollinger_sd": 2.0,
+      "last_signal_bar": "15:05",
+      "last_entry_bar": "14:20",
+      "exit_time": "15:16",
+      "act_delay_seconds": 60,
+      "history_days": 12,
+      "max_spread_pct": 5.0,
+      "poll_seconds": 10
+    },
+    "nifty_weekly_iron_condor": {
+      "_note": "Details removed from the public copy.",
+      "enabled": true,
+      "registry_name": "nifty_weekly_iron_condor",
+      "underlying": "NIFTY",
+      "entry_window": [
+        "15:05",
+        "15:14"
+      ],
+      "short_distance_pct": 2.5,
+      "wing_points": 400,
+      "stop_value_multiple": 4.0,
+      "stop_check_window": [
+        "15:15",
+        "15:25"
+      ],
+      "exit_by": "15:00",
+      "max_lots": 20,
+      "skip_greeks_budget": true
+    },
     "portfolio_risk": {
       "_note": "Details removed from the public copy.",
-      "gap_risk_enforce": false
+      "gap_risk_enforce": false,
+      "_min_lots_one_lot_fallback_note": "Details removed from the public copy.",
+      "_min_lots_one_lot_fallback_options": {
+        "paper": [
+          true,
+          false
+        ],
+        "live": [
+          false,
+          true
+        ]
+      },
+      "min_lots_one_lot_fallback": {
+        "paper": true,
+        "live": false
+      }
     },
     "rom": {
       "min_annualized_pct": 24

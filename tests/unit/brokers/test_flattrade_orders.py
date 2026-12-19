@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from src.brokers.adapters.flattrade import adapter as adapter_mod
 from src.brokers.adapters.flattrade.client import FlattradeError, FlattradeTransportError
-from src.brokers.base import GTTRequest, OrderRequest, OrderWindowClosed
+from src.brokers.base import OrderRequest, OrderWindowClosed
 
 from tests.unit.brokers.fixtures.flattrade_fakes import (
     NOW,
@@ -234,7 +234,7 @@ async def test_market_is_sent_ioc_in_session_and_amo_keeps_validity(
     monkeypatch.setattr(adapter_mod, "_order_variety", lambda now: "AMO")
     await adapter.place_order(_req(order_type="MARKET", price=None, validity="DAY"))
     market, limit, amo = router.payloads("PlaceOrder")
-    assert (market["prctyp"], market["ret"]) == ("LMT", "IOC")
+    assert (market["prctyp"], market["ret"]) == ("LMT", "DAY")
     assert limit["ret"] == "DAY"
     assert amo["ret"] == "DAY"
 
@@ -885,7 +885,7 @@ async def test_get_trades_filters_by_order_number() -> None:
 # ── live orders gate (review C1) ──────────────────────────────────────────────
 
 
-async def test_live_orders_are_off_by_default_and_nothing_is_sent(
+async def test_with_live_orders_switched_off_nothing_is_sent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import json
@@ -895,7 +895,7 @@ async def test_live_orders_are_off_by_default_and_nothing_is_sent(
 
     matrix = Path(adapter_mod.__file__).parents[2] / "capability_matrix.json"
     shipped = json.loads(matrix.read_text(encoding="utf-8"))["flattrade"]
-    assert shipped["live_orders_verified"] is False
+    assert shipped["live_orders_verified"] is True
     monkeypatch.setitem(adapter_mod._CAPS, "live_orders_verified", False)
     adapter, router, _ = make_adapter(
         {
@@ -921,7 +921,10 @@ async def test_live_orders_are_off_by_default_and_nothing_is_sent(
 # ── order margin (gated) ──────────────────────────────────────────────────────
 
 
-async def test_order_margin_gated_before_any_validation_or_request() -> None:
+async def test_order_margin_gated_before_any_validation_or_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(adapter_mod._CAPS, "margin_api_verified", False)
     adapter, router, _ = make_adapter({})
     with pytest.raises(NotImplementedError, match="margin_api_verified"):
         await adapter.get_order_margin([])
@@ -1011,20 +1014,8 @@ async def test_order_margin_rejection_or_missing_total_raises(reply: dict[str, A
 # ── GTT / capabilities ────────────────────────────────────────────────────────
 
 
-async def test_gtt_methods_not_implemented_and_capabilities_false() -> None:
-    adapter, router, _ = make_adapter({})
-    gtt = GTTRequest(
-        "RELIANCE", "DELIVERY", "TWO_LEG", 1, "T1", 2400.0, "LIMIT", 2399.0, 2600.0, 2600.0
-    )
-    for coro in (
-        adapter.place_gtt(gtt),
-        adapter.modify_gtt("1", {}),
-        adapter.cancel_gtt("1"),
-        adapter.get_all_gtts(),
-    ):
-        with pytest.raises(NotImplementedError, match="UNVERIFIED"):
-            await coro
-    assert router.calls == []
+async def test_gtt_is_not_offered_to_the_engine_before_its_live_test() -> None:
+    adapter, _, _ = make_adapter({})
     assert adapter.supports_gtt() is False
     assert adapter.supports_bracket_order() is False
     assert adapter.supports_cover_order() is False

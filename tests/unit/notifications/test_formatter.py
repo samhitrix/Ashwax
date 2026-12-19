@@ -645,7 +645,8 @@ def test_closed_leg_alert_states_the_realised_pnl_first() -> None:
     )
     text = format_partial_book(ev)
     assert "LEG CLOSED" in text and "NIFTY 22300 PE" in text and "🔴" in text
-    assert "Realised: <b>-₹1,560.00</b>" in text
+    assert "P&L: <b>-₹1,560.00</b>" in text
+    assert "SELL NIFTY 22300 PE × 195" in text and "Reason:" in text
     assert (
         "Still open" not in text and "Booked so far" not in text
     )  # just the realised P&L, nothing else
@@ -682,6 +683,53 @@ def test_single_leg_exit_has_no_redundant_breakdown() -> None:
         payload={"net_pnl": 5.0, "leg_pnls": [{"leg": "CE 1", "pnl": 5.0}]},
     )
     assert "Legs:" not in format_exit(ev)
+
+
+def test_options_alerts_lead_with_the_strategy_and_list_each_leg() -> None:
+    """earlier: the alert must say WHICH strategy first, name each contract fully, and state P&L clearly."""
+    from src.notifications.events import NotificationEvent
+    from src.notifications.formatter import format_exit, format_partial_book
+
+    leg = NotificationEvent(
+        EventKind.PARTIAL_BOOK,
+        is_paper=True,
+        symbol="BFO:XYZ",
+        segment="OPTIONS",
+        payload={
+            "leg_label": "SENSEX 03DEC 80000 PE",
+            "strategy_name": "options_demo",
+            "side": "SELL",
+            "qty": 20,
+            "entry": 100.0,
+            "exit": 110.0,
+            "reason": "SHORT_PREMIUM_TIME_EXIT 15:10",
+            "realized_pnl": -200.0,
+        },
+    )
+    first = format_partial_book(leg).split("\n")[0]
+    assert "LEG CLOSED" in first and "options_demo" in first
+
+    ex = NotificationEvent(
+        EventKind.EXIT,
+        is_paper=True,
+        symbol="BSE:SENSEX",
+        segment="OPTIONS",
+        payload={
+            "reason": "SHORT_PREMIUM_TIME_EXIT",
+            "net_pnl": -50.0,
+            "strategy_name": "options_demo",
+            "leg_pnls": [
+                {"leg": "SENSEX 03DEC 80000 PE", "pnl": -200.0},
+                {"leg": "SENSEX 03DEC 80000 CE", "pnl": 150.0},
+            ],
+        },
+    )
+    text = format_exit(ex)
+    assert "options_demo" in text.split("\n")[0]
+    assert "P&L: <b>-₹50.00</b>" in text
+    assert (
+        "• SENSEX 03DEC 80000 PE: -₹200.00" in text and "• SENSEX 03DEC 80000 CE: +₹150.00" in text
+    )
 
 
 def _live_row(symbol: str, broker: str | None) -> dict[str, object]:
@@ -838,9 +886,155 @@ def test_eod_summary_lists_options_pnl_per_strategy() -> None:
                 "trade_count": 2,
                 "net_pnl": -700.0,
                 "booked_options": -700.0,
-                "options_by_strategy": {"sp2": -1500.0, "iron_condor": 800.0},
+                "booked_items": {"OPTIONS": {"sp2": -1500.0, "iron_condor": 800.0}},
             }
         },
     )
     text = format_eod_summary(ev)
-    assert text.index("iron_condor ₹800.00") < text.index("sp2 ₹-1,500.00")
+    assert text.index("iron_condor") < text.index("+800") < text.index("sp2") < text.index("-1,500")
+
+
+def test_position_update_and_eod_give_swing_intraday_options_their_own_section() -> None:
+    booked = {"SWING": {"BBB": 800.0}, "INTRADAY": {"CCC": -150.0}, "OPTIONS": {"condor": -400.0}}
+    row = {
+        "is_paper": True,
+        "segment": "SWING",
+        "symbol": "AAA",
+        "quantity": 1,
+        "ltp": 130.0,
+        "unrealized_pnl": 30.0,
+    }
+    update = format_event(
+        NotificationEvent(
+            kind=EventKind.POSITION_UPDATE,
+            is_paper=True,
+            payload={
+                "rows": [row],
+                "realized_today_paper": 250.0,
+                "realized_today_live": 0.0,
+                "booked_items_paper": booked,
+            },
+        )
+    )
+    eod = format_event(
+        NotificationEvent(
+            kind=EventKind.EOD_SUMMARY,
+            is_paper=True,
+            payload={
+                "paper": {
+                    "trade_count": 3,
+                    "net_pnl": 250.0,
+                    "booked_items": booked,
+                    "open_rows": [row],
+                    "open_count": 1,
+                    "open_unrealized": 30.0,
+                },
+                "live": {},
+            },
+        )
+    )
+    for msg in (update, eod):
+        _, rest = msg.split("<b>Swing</b>")
+        swing, rest = rest.split("<b>Intraday</b>")
+        intraday, options = rest.split("<b>Options</b>")
+        assert "AAA" in swing and "BBB" in swing and "Total: ₹830.00" in swing
+        assert "CCC" in intraday and "Booked: ₹-150.00" in intraday
+        assert "Unrealised: ₹0.00" in intraday
+        assert "condor" in options and "Booked: ₹-400.00" in options
+
+
+def test_over_long_message_is_cut_without_leaving_a_table_open() -> None:
+    from src.notifications.formatter import _clip
+
+    out = _clip("<pre>" + "row\n" * 3000 + "</pre>")
+    assert len(out) <= _TELEGRAM_MAX_CHARS
+    assert out.count("<pre>") == out.count("</pre>") == 1
+
+
+def test_position_update_with_dead_price_feed_says_so_not_zero() -> None:
+    # Found live earlier both broker feeds were down, every row fell back to its entry
+    # price, and the 15-min update showed a flat 0 P&L all day as if it were real.
+    text = format_event(
+        NotificationEvent(
+            EventKind.POSITION_UPDATE,
+            True,
+            payload={
+                "rows": [
+                    {
+                        "is_paper": True,
+                        "segment": "SWING",
+                        "symbol": "ALPHA",
+                        "quantity": 10,
+                        "fill_price": 100.0,
+                        "ltp": None,
+                        "current_sl": 90.0,
+                        "unrealized_pnl": None,
+                    },
+                    {
+                        "is_paper": True,
+                        "segment": "SWING",
+                        "symbol": "BETA",
+                        "quantity": 5,
+                        "fill_price": 200.0,
+                        "ltp": 210.0,
+                        "current_sl": 190.0,
+                        "unrealized_pnl": 50.0,
+                    },
+                ]
+            },
+        )
+    )
+    assert "No live price for 1 of 2 open positions" in text
+    alpha_line = next(line for line in text.splitlines() if line.startswith("ALPHA"))
+    assert "n/a" in alpha_line and "+0.00" not in alpha_line
+
+
+def test_position_update_with_prices_has_no_warning() -> None:
+    text = format_event(
+        NotificationEvent(
+            EventKind.POSITION_UPDATE,
+            True,
+            payload={
+                "rows": [
+                    {
+                        "is_paper": True,
+                        "segment": "SWING",
+                        "symbol": "BETA",
+                        "quantity": 5,
+                        "fill_price": 200.0,
+                        "ltp": 210.0,
+                        "unrealized_pnl": 50.0,
+                    }
+                ]
+            },
+        )
+    )
+    assert "No live price" not in text
+
+
+def test_order_waiting_message() -> None:
+    from src.notifications.events import Segment
+
+    ev = NotificationEvent(
+        EventKind.ORDER_WAITING,
+        True,
+        symbol="ALPHA",
+        segment=Segment.SWING,
+        payload={"strategy": "band_book", "direction": "LONG", "qty": 23, "price": 100.5},
+    )
+    text = format_event(ev)
+    assert "[PAPER][SWING]" in text and "ORDER WAITING" in text and "ALPHA" in text
+    assert "23" in text and "100.50" in text and "band_book" in text
+    assert "not bought yet" in text.lower()
+
+
+def test_exit_reasons_are_escaped_for_telegram() -> None:
+    """earlier: "mtm=840 <= floor=1000" made Telegram refuse the whole LEG CLOSED message."""
+    reason = "TRAIL_LOCK mtm=840 <= floor=1000 & peak=4038"
+    for kind, payload in (
+        (EventKind.PARTIAL_BOOK, {"realized_pnl": 10.0, "reason": reason}),
+        (EventKind.EXIT, {"strategy_name": "options_demo", "reason": reason}),
+        (EventKind.EXIT, {"reason": reason}),
+    ):
+        text = format_event(NotificationEvent(kind, True, symbol="ALPHA", payload=payload))
+        assert "840 &lt;= floor=1000 &amp; peak" in text and "<=" not in text

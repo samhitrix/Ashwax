@@ -180,3 +180,17 @@ def test_resolve_engine_counts_unknown_strategy_is_swing():
     intra, swing = resolve_engine_counts({"mystery": 3}, {})
     assert intra == 0
     assert swing == 3
+
+
+def test_daily_trade_cap_reason_counts_the_live_brokers_bucket_not_the_paper_one() -> None:
+    """Per-broker risk: a live signal with no "live:<broker>" entry reads the combined live
+    count, exactly as evaluate() does, never the legacy (paper) counter."""
+    from src.risk.crm import daily_trade_cap_reason
+
+    ctx = _ctx_with_budgets()
+    ctx.per_broker_equity = True
+    ctx.strategy_execution_mode = {"orb": "live"}
+    ctx.intraday_trades_today = 99  # paper
+    ctx.mode_engine_trades_today = {"live:intraday": 0}
+
+    assert daily_trade_cap_reason(_sig("intraday", "orb"), ctx) is None

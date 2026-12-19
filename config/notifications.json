@@ -5,6 +5,7 @@
   "events": {
     "entry_fill": true,
     "entry_rejected": true,
+    "order_waiting": true,
     "exit": true,
     "modify_sl": true,
     "partial_book": true,
@@ -12,7 +13,11 @@
     "eod_summary": true,
     "strategy_error": true,
     "llm_health": true,
-    "market_holiday": true
+    "market_holiday": true,
+    "holiday_list_missing": true,
+    "holiday_list_updated": true,
+    "sma445_band_daily": true,
+    "broker_login": true
   },
   "throttle": {
     "modify_min_seconds_per_trade": 90,

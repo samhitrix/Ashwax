@@ -453,6 +453,22 @@ class ConditionCompiler:
             sma_high = df["high"].rolling(period).mean()
             return (df["close"] > sma_high) & (df["close"].shift(1) <= sma_high.shift(1))
 
+        if pattern == "sma_band_low_cross":
+            # Whole candle above the SMA-of-highs band: today's LOW clears it while
+            # yesterday's low had not (fresh cross). Hypothesis AC's frozen buy rule.
+            period = int(p.get("period", 445))
+            sma_high = df["high"].rolling(period).mean()
+            return (df["low"] > sma_high) & (df["low"].shift(1) <= sma_high.shift(1))
+
+        if pattern == "no_big_move":
+            # Guard against splits/bad prints the daily data has not adjusted: no
+            # one-day close-to-close move above max_move_pct in the last `lookback`
+            # bars (today included). Hypothesis AC's 35% / 445-session guard.
+            lookback = int(p.get("lookback", 445))
+            limit = float(p.get("max_move_pct", 35.0)) / 100.0
+            big = (df["close"].pct_change().abs() > limit).astype(float)
+            return big.rolling(lookback, min_periods=1).max() == 0
+
         if pattern == "pullback_trigger":
             # Regime Pullback Swing (spec §3-4): arm on the first close back
             # under a short SMA after a qualifying streak above it; track the
@@ -724,6 +740,19 @@ def _compute_sl_value(
         raw = entry + atr_val * mult if is_short else entry - atr_val * mult
         return _clamp(raw)
 
+    if sl.method == SLMethod.SMA_BAND:
+        # Disaster stop buffer_pct beyond the SMA band of the opposite candle side
+        # (SMA of lows for a long). NOT clamped to max_sl_pct: the band is the stop,
+        # often 10-30% away. CRM G1 still refuses any stop above the operator limit
+        # unless the strategy is a paper own book (capital.json).
+        period = int(sl.period or 445)
+        buf = float(sl.buffer_pct) / 100
+        if is_short:
+            band = float(df["high"].rolling(period).mean().iloc[idx])
+            return band * (1 + buf)
+        band = float(df["low"].rolling(period).mean().iloc[idx])
+        return band * (1 - buf)
+
     if sl.method == SLMethod.FIXED_PCT:
         pct = float(sl.fixed_pct or sl.max_sl_pct)
         return entry * (1 + pct / 100) if is_short else entry * (1 - pct / 100)
@@ -809,12 +838,14 @@ def _compute_trail_value(
         # lows for a long, SMA of highs for a short) rather than SMA of close —
         # a slow-moving band exit: exit when close crosses below (long) / above
         # (short) that band, not a fixed R multiple off entry.
+        # buffer_pct (default 0) keeps the stop that far beyond the band.
         period = trail.period or 445
+        buf = float(getattr(trail, "buffer_pct", 0.0) or 0.0) / 100
         if is_short:
             val = float(df["high"].rolling(period).mean().iloc[idx])
-            return _tighten(val)
+            return _tighten(val * (1 + buf))
         val = float(df["low"].rolling(period).mean().iloc[idx])
-        return _tighten(val)
+        return _tighten(val * (1 - buf))
 
     if trail.method == TrailMethod.FIXED_PCT:
         pct = (trail.fixed_pct or 5.0) / 100
@@ -871,6 +902,7 @@ class _ExitState:
     giveback: Any = None  # GivebackLock | None
     time_decay: Any = ()  # sequence of TimeDecayStep
     tz: str | None = None  # exchange timezone for time_decay clock reads
+    band_exit_period: int | None = None  # whole candle beyond SMA band -> exit at close
 
 
 @dataclass
@@ -965,6 +997,7 @@ def _make_exit_state(
         giveback=getattr(ec, "giveback_lock", None),
         time_decay=tuple(getattr(ec, "time_decay", None) or ()),
         tz=(spec.intraday.timezone if is_intraday else None),
+        band_exit_period=getattr(ec, "band_exit_period", None),
     )
 
 
@@ -1017,12 +1050,17 @@ def _smart_exit_step(
     ha_color: Any = None,
     ema9: Any = None,
     regime_ok: bool | None = None,
+    stop_first: bool = False,
 ) -> _BarExit:
     """Advance the trade one bar. Mutates `state` (sl, partial_booked, be_moved,
     peak/trough). Returns the exit decision for this bar. `ha_color`/`ema9` are the
     precomputed reversal arrays (backtest); when None they are computed from df.
     `regime_ok` is this bar's regime-gate reading for the position's own side
-    (None when regime_flip_exit is off or unavailable — never forces an exit)."""
+    (None when regime_flip_exit is off or unavailable — never forces an exit).
+
+    `stop_first` (backtest only): if the bar reached the stop that was in force when it
+    opened, exit there before anything else on the bar counts, and at the open when the
+    bar opened past it. Live tracking leaves it off; the broker decides its fills."""
     lo = float(df["low"].iloc[i])
     hi = float(df["high"].iloc[i])
     close = float(df["close"].iloc[i])
@@ -1030,6 +1068,12 @@ def _smart_exit_step(
     risk = state.initial_risk
     booked = False
     sl_changed = False
+
+    if stop_first and ((hi >= state.sl) if is_short else (lo <= state.sl)):
+        bar_open = float(df["open"].iloc[i])
+        fill = max(state.sl, bar_open) if is_short else min(state.sl, bar_open)
+        trailed = (state.sl < state.entry) if is_short else (state.sl > state.entry)
+        return _BarExit(True, fill, "Trail SL" if trailed else "SL Hit")
 
     # Exit 1a — book 50% at partial_book_r, then ride the rest from breakeven.
     if state.partial_r is not None and not state.partial_booked and risk > 0:
@@ -1112,6 +1156,16 @@ def _smart_exit_step(
                 state.sl = new_sl
                 sl_changed = True
 
+    # Exit 2b — whole candle beyond the SMA band (long: HIGH below SMA(low, p)),
+    # judged at the close. Hypothesis AC's frozen sell rule.
+    band_exit = False
+    _bp = state.band_exit_period
+    if _bp and i + 1 >= _bp:
+        if is_short:
+            band_exit = lo > float(df["high"].iloc[i - _bp + 1 : i + 1].mean())
+        else:
+            band_exit = hi < float(df["low"].iloc[i - _bp + 1 : i + 1].mean())
+
     # Exit 3 — reversal guard, only once protected (partial booked or stop at BE).
     reversal_exit = False
     if state.reversal_on and (state.partial_booked or state.be_moved):
@@ -1150,7 +1204,16 @@ def _smart_exit_step(
 
     if lock_forced:
         return _BarExit(True, close, "Lock Stop", sl_changed, booked)
-    if hit_sl or hit_target or time_out or ma_close_exit or in_exit or reversal_exit or regime_flip:
+    if (
+        hit_sl
+        or hit_target
+        or time_out
+        or ma_close_exit
+        or band_exit
+        or in_exit
+        or reversal_exit
+        or regime_flip
+    ):
         if hit_sl and hit_target:
             exit_price, reason = state.sl, "SL Hit"  # pessimistic: SL first
         elif hit_sl:
@@ -1164,6 +1227,8 @@ def _smart_exit_step(
             exit_price, reason = close, "EOD Exit"
         elif ma_close_exit:
             exit_price, reason = close, "MA Close"
+        elif band_exit:
+            exit_price, reason = close, "Band Exit"
         elif regime_flip:
             exit_price, reason = close, "Regime Flip"
         else:
@@ -1666,6 +1731,7 @@ class CompiledStrategy:
                     ha_color=ha_color,
                     ema9=ema9,
                     regime_ok=regime_ok,
+                    stop_first=True,
                 )
                 if be.exit:
                     exit_price, reason = be.exit_price, be.reason

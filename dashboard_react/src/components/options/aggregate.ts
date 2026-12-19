@@ -47,6 +47,8 @@ export interface StrategyGroup {
   structures: string;
   positions: ViewPosition[];
   openLegs: number;
+  /** Every leg of the shown positions, closed ones included -- the Legs column reads "open/total". */
+  totalLegs: number;
   total: number | null;
   unbooked: number | null;
   booked: number;
@@ -76,10 +78,12 @@ export function groupByStrategy(views: ViewPosition[]): StrategyGroup[] {
       key,
       name: first.registryStrategy ?? first.strategy,
       isPaper: first.isPaper,
-      underlyings: [...new Set(positions.map((p) => rootOf(p.underlying)))].join(', '),
+      // Underlyings with an open position; a fully closed strategy falls back to what it traded today.
+      underlyings: [...new Set((open.length ? open : positions).map((p) => rootOf(p.underlying)))].join(', '),
       structures: [...new Set(positions.map((p) => p.strategy))].join(', '),
       positions,
       openLegs: open.reduce((n, p) => n + p.legs.filter((l) => l.state !== 'CLOSED').length, 0),
+      totalLegs: positions.reduce((n, p) => n + p.legs.length, 0),
       total: sumKnown(positions.map((p) => p.vTotal)),
       unbooked: sumKnown(positions.map((p) => p.vUnbooked)),
       booked: positions.reduce((n, p) => n + p.vBooked, 0),

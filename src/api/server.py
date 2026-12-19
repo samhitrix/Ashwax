@@ -46,7 +46,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from kiteconnect import KiteConnect
 
 from src.api.broker_access import (
@@ -182,6 +182,7 @@ app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1
 _kite_client: KiteConnect | None = None
 _kite_client_token: str = ""
 _kite_client_lock = threading.Lock()
+_kite_auth_lock = threading.Lock()  # serialises _kite_refreshed's token check
 
 
 def _kite() -> KiteConnect:
@@ -320,11 +321,14 @@ def _kite_refreshed() -> KiteConnect:
     import contextlib
     import time
 
-    now = time.monotonic()
-    if now - _last_auth_check >= _AUTH_CHECK_INTERVAL_S:
-        with contextlib.suppress(Exception):
-            _ACCESS_TOKEN = auto_refresh(_ENV)
-        _last_auth_check = now
+    # One check at a time: two endpoints passing the throttle together ran two headless Kite
+    # logins in the same millisecond with the same TOTP code .
+    with _kite_auth_lock:
+        now = time.monotonic()
+        if now - _last_auth_check >= _AUTH_CHECK_INTERVAL_S:
+            with contextlib.suppress(Exception):
+                _ACCESS_TOKEN = auto_refresh(_ENV)
+            _last_auth_check = now
     return _kite()
 
 
@@ -390,6 +394,7 @@ async def _engine_heartbeats() -> list[dict[str, Any]]:
     Single-process architecture: all engines share the orchestrator PID and the
     same measured process-wide CPU/RSS (psutil), written by the heartbeat loop.
     Status is derived from heartbeat age, so a dead process → STOPPED, not faked.
+    The watcher's own row is left out: it is not an engine and the Watcher page shows it.
 
     A transient DB error raises 503 (NOT an empty list) so the Self-Healing grid
     keeps its last-good rows instead of blanking to "0 engines" — empty list is
@@ -402,7 +407,7 @@ async def _engine_heartbeats() -> list[dict[str, Any]]:
     try:
         rows = await _db_pool.fetch(
             "SELECT engine_name, pid, status, metadata, last_beat "
-            "FROM engine_heartbeats ORDER BY engine_name"
+            "FROM engine_heartbeats WHERE engine_name <> 'watcher' ORDER BY engine_name"
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail="heartbeat query failed") from exc
@@ -568,6 +573,29 @@ def _segment_modes() -> dict[str, str]:
     }
 
 
+def _summary_mode(segments: dict[str, str]) -> str:
+    """PAPER / LIVE / MIXED across the segment defaults AND every enabled registry
+    strategy's own execution_mode, mirroring orchestrator._resolve_is_paper: a
+    per-strategy execution_mode overrides its segment, and operator.json
+    account.paper_mode_locked forces everything to PAPER."""
+    cfg = _config_dir()
+    try:
+        op_cfg = json.loads((cfg / "operator.json").read_text(encoding="utf-8"))
+        if op_cfg.get("account", {}).get("paper_mode_locked", False):
+            return "PAPER"
+    except (OSError, ValueError):
+        pass
+    modes = set(segments.values())
+    try:
+        reg = json.loads((cfg / "strategies_registry.json").read_text(encoding="utf-8"))
+        for e in reg.get("strategies", []):
+            if e.get("enabled"):
+                modes.add("LIVE" if e.get("execution_mode") == "live" else "PAPER")
+    except (OSError, ValueError):
+        pass
+    return modes.pop() if len(modes) == 1 else "MIXED"
+
+
 @app.get("/api/agent_status")
 async def agent_status() -> dict[str, Any]:
     """Returns whether the trading engine is active based on recent DB heartbeat.
@@ -583,16 +611,13 @@ async def agent_status() -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="db pool unavailable")
     try:
         row = await _db_pool.fetchrow(
-            "SELECT last_beat FROM engine_heartbeats ORDER BY last_beat DESC LIMIT 1"
+            "SELECT last_beat FROM engine_heartbeats WHERE engine_name <> 'watcher' "
+            "ORDER BY last_beat DESC LIMIT 1"  # the watcher beats on its own, engine or not
         )
     except Exception as exc:
         raise HTTPException(status_code=503, detail="heartbeat query failed") from exc
     segments = _segment_modes()
-    # mode stays a single summary for old dashboard builds/back-compat: PAPER only
-    # when every segment is paper, LIVE only when every segment is live, else the
-    # dashboard should read `segments` instead (per-segment can be genuinely mixed).
-    _modes = set(segments.values())
-    mode = _modes.pop() if len(_modes) == 1 else "MIXED"
+    mode = _summary_mode(segments)
     if not row:
         return {"active": False, "mode": mode, "segments": segments}
     ts = row["last_beat"]
@@ -786,10 +811,32 @@ def _route_if_live(entry: dict[str, Any]) -> BrokerRoute:
 _CONFIG_WRITE_LOCK = threading.Lock()
 
 
+def _refuse_watcher_fix_change(path: Path, content: dict[str, Any]) -> None:
+    """The ``fix`` block of config/watcher.json is the file-only gate of watcher fix mode: 403 for
+    a write that would add, remove or change it, or when the file cannot be read to compare."""
+    if path.name.casefold() != "watcher.json":
+        return
+
+    def fix_block(doc: Any) -> str:
+        # Compared as JSON text: in Python False == 0, and that edit must count as a change.
+        return json.dumps({"fix": doc["fix"]} if "fix" in doc else {}, sort_keys=True)
+
+    try:
+        same = fix_block(json.loads(path.read_text(encoding="utf-8"))) == fix_block(content)
+    except (OSError, ValueError, TypeError):
+        same = False
+    if not same:
+        raise HTTPException(
+            status_code=403,
+            detail='The "fix" block can only be changed by editing config/watcher.json on the server.',
+        )
+
+
 def _write_json_atomic(path: Path, content: dict[str, Any]) -> None:
     """Backup, then write through a UNIQUE temp file in the same directory and os.replace it in
     (a shared temp name lets one writer replace another's half-written file). Call with
     _CONFIG_WRITE_LOCK held."""
+    _refuse_watcher_fix_change(path, content)
     _backup_config_file(path)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
@@ -1088,6 +1135,48 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
     return data
 
 
+async def _trail_breakeven_closes(rows: list[Any], trail_only: dict[str, str]) -> dict[str, float]:
+    """Close needed for a trail-only strategy's ATR trail to lift the stop to entry.
+
+    Mirrors the compiler's ATR_TRAIL (stop = close - mult*ATR, ratchet only), so for
+    a long the stop reaches entry on a close of entry + mult*ATR (short: minus).
+    Uses the latest stored daily ATR; display-only, never feeds an exit.
+    """
+    import pandas as pd
+
+    from src.strategies.indicators.library import compute
+
+    out: dict[str, float] = {}
+    for r in rows:
+        name = r["strategy_name"] or ""
+        if name not in trail_only or r["fill_price"] is None:
+            continue
+        try:
+            spec = json.loads((_BASE / "strategies" / "builtin" / f"{name}.json").read_text())
+            ts = spec["exit_conditions"]["trailing_stop"]
+            if ts.get("method") != "atr_trail":
+                continue
+            period, mult = int(ts.get("atr_period") or 14), float(ts.get("atr_multiplier") or 2.0)
+            bars = await _db_pool.fetch(
+                "SELECT high, low, close FROM ohlcv_candles WHERE symbol = $1 AND timeframe = '1d'"
+                " ORDER BY ts DESC LIMIT $2",
+                r["symbol"].split(":")[-1],
+                period * 4,
+            )
+            if len(bars) <= period:
+                continue
+            df = pd.DataFrame([dict(b) for b in reversed(bars)]).astype(float)
+            atr = float(compute(df, "ATR", period=period).iloc[-1])
+            entry = float(r["fill_price"])
+            is_short = str(r["direction"] or "").lower() == "short"
+            out[r["agent_trade_id"]] = round(
+                entry - mult * atr if is_short else entry + mult * atr, 2
+            )
+        except Exception as e:
+            _log.warning("swing_breakeven_close_failed trade=%s err=%s", r["agent_trade_id"], e)
+    return out
+
+
 @app.get("/api/swing_positions")
 async def get_swing_positions(mode: str = "all") -> list[Any]:
     """Open CNC (swing/delivery) positions — DB truth, trades UNION paper_trades.
@@ -1103,10 +1192,11 @@ async def get_swing_positions(mode: str = "all") -> list[Any]:
     try:
         rows = await _fetch_exec_broker_aware(
             "trades",
-            lambda col: f"""
+            lambda col: (
+                f"""
             SELECT agent_trade_id, symbol, strategy_name, direction, quantity,
                    fill_price, exit_price, current_sl, current_target, partial_pnl_booked,
-                   entry_timestamp, exit_timestamp, false AS is_paper, {col}
+                   partial_qty_booked, entry_timestamp, exit_timestamp, false AS is_paper, {col}
               FROM trades
              WHERE product = 'CNC' AND order_state NOT IN
                    ('CLOSED','REJECTED','CANCELLED','TIMED_OUT')
@@ -1114,13 +1204,15 @@ async def get_swing_positions(mode: str = "all") -> list[Any]:
             UNION ALL
             SELECT agent_trade_id, symbol, strategy_name, direction, quantity,
                    fill_price, exit_price, current_sl, current_target, partial_pnl_booked,
-                   entry_timestamp, exit_timestamp, is_paper, NULL::text AS exec_broker
+                   partial_qty_booked, entry_timestamp, exit_timestamp, is_paper,
+                   NULL::text AS exec_broker
               FROM paper_trades
              WHERE product = 'CNC' AND order_state NOT IN
                    ('CLOSED','REJECTED','CANCELLED','TIMED_OUT')
                AND fill_price IS NOT NULL
              ORDER BY entry_timestamp DESC
-            """,  # noqa: S608
+            """  # noqa: S608
+            ),
         )
     except Exception:
         return []
@@ -1180,6 +1272,12 @@ async def get_swing_positions(mode: str = "all") -> list[Any]:
             ltp_map = {}
             prev_close_map = {}
 
+    # Trail-only strategies carry a placeholder spec target (e.g. 20R) that never
+    # drives the exit; the dashboard shows their real exit plan instead of the price.
+    from src.orchestrator import _G9_TRAIL_ONLY_EXIT_PLANS
+
+    breakeven_close = await _trail_breakeven_closes(rows, _G9_TRAIL_ONLY_EXIT_PLANS)
+
     out = []
     for r in rows:
         entry = float(r["fill_price"] or 0)
@@ -1200,6 +1298,8 @@ async def get_swing_positions(mode: str = "all") -> list[Any]:
                 "exitPrice": float(r["exit_price"]) if r["exit_price"] is not None else None,
                 "stopLoss": float(r["current_sl"]) if r["current_sl"] is not None else None,
                 "target": float(r["current_target"]) if r["current_target"] is not None else None,
+                "exitPlan": _G9_TRAIL_ONLY_EXIT_PLANS.get(r["strategy_name"] or ""),
+                "breakevenClose": breakeven_close.get(r["agent_trade_id"]),
                 "entryTime": str(r["entry_timestamp"]) if r["entry_timestamp"] else "",
                 "exitTime": str(r["exit_timestamp"]) if r["exit_timestamp"] else "",
                 "paper": bool(r["is_paper"]),
@@ -1214,6 +1314,7 @@ async def get_swing_positions(mode: str = "all") -> list[Any]:
                 # still open — booked profit was previously invisible entirely once
                 # a partial fired, since order_state stays open (not CLOSED).
                 "partialPnlBooked": round(booked, 2),
+                "partialQtyBooked": int(r.get("partial_qty_booked") or 0),
                 "pnl": round(unrealized + booked, 2) if ltp > 0 else (round(booked, 2) or None),
             }
         )
@@ -1224,12 +1325,14 @@ async def get_swing_positions(mode: str = "all") -> list[Any]:
 
 
 @app.get("/api/orders")
-def get_orders() -> list[Any]:
+def get_orders(fresh: bool = False) -> list[Any]:
     if not _kite_configured():
         return []  # Kite order book; nothing to show without Kite (never mock)
     try:
         # 4s TTL: orders change only on a fill/placement, and the dashboard polls at 5s.
-        return _broker_cached("orders", 4.0, _kite().orders)
+        # fresh=1: the toast loop asks only right after the trade ledger moved, so the
+        # toast is not up to 4s late; 0.5s still folds simultaneous callers into one call.
+        return _broker_cached("orders", 0.5 if fresh else 4.0, _kite().orders)
     except Exception as exc:
         return [{"error": str(exc)}]
 
@@ -1250,7 +1353,7 @@ def _funds_block(m: Any) -> dict[str, float]:
         "available_cash": float(m.available_cash),
         "used_margin": float(m.used_margin),
         "collateral": float(m.collateral),
-        "net": float(m.equity),
+        "net": float(m.equity if m.fno_available is None else m.fno_available),
     }
 
 
@@ -1304,8 +1407,8 @@ async def get_options_funds_margins() -> dict[str, Any]:
     capital sleeve, same figure SellerDesk.available_margin() uses in paper
     mode) for paper; the live broker margins call (same as /api/margins) for
     live; config/capital.json's options.max_share_of_shared_risk (src/risk/
-    budget.py), scaled to live equity, for both -- it is one account-wide
-    ceiling, not a separate paper/live figure."""
+    budget.py) of each account's own capital, against that account's open
+    worst-case loss (own-slot strategies excluded, as the desk does)."""
     from src.options import seller_settings as _seller_settings
     from src.risk.budget import get_budget
 
@@ -1335,27 +1438,443 @@ async def get_options_funds_margins() -> dict[str, Any]:
         # (net equity, incl. collateral) -- operator correction earlier,
         # these were swapped.
         live_fund = live_m.available_cash
-        live_margin = live_m.equity
+        live_margin = live_m.equity if live_m.fno_available is None else live_m.fno_available
         live_equity = live_m.equity
     except Exception:
         pass
 
+    # Shared RISK is worst-case loss, not margin, and each account is measured against its own
+    # capital -- the same figures the desk's ceiling uses (SellerDesk._open_shared_risk).
+    from src.options.seller_desk import (
+        BUYER_TYPE,
+        EXPIRY_DAY_TYPE,
+        SHORT_PREMIUM_TYPES,
+        WEEKLY_CONDOR_TYPE,
+    )
+
+    own_slot = {*SHORT_PREMIUM_TYPES, EXPIRY_DAY_TYPE, WEEKLY_CONDOR_TYPE, BUYER_TYPE}
+    used = {True: 0.0, False: 0.0}
+    total = {True: 0.0, False: 0.0}  # every open position, own-slot ones included
+    if _db_pool is not None:
+        try:
+            for r in await _db_pool.fetch(
+                "SELECT is_paper, strategy_type, max_loss, entry_margin FROM options_positions "
+                "WHERE status = 'OPEN'"
+            ):
+                loss = float(r["max_loss"] or 0.0)
+                loss = loss if loss > 0 else float(r["entry_margin"] or 0.0)
+                total[bool(r["is_paper"])] += loss
+                if r["strategy_type"] not in own_slot:
+                    used[bool(r["is_paper"])] += loss
+        except Exception as exc:
+            _log.warning("options_shared_risk_read_failed err=%s", exc)
+
     budget = get_budget()
-    equity_for_ceiling = live_equity or budget.account.fallback_equity_rupees
-    ceiling = budget.options.max_share_of_shared_risk_rupees(equity_for_ceiling)
+    ceiling_of = budget.options.max_share_of_shared_risk_rupees
 
     return {
         "paper": {
             "fundAvailable": paper_capital,
             "marginAvailable": max(0.0, paper_capital - paper_committed),
-            "sharedRiskCeiling": ceiling,
+            "sharedRiskCeiling": ceiling_of(paper_capital),
+            "sharedRiskUsed": used[True],
+            "totalRiskUsed": total[True],
         },
         "live": {
             "fundAvailable": live_fund,
             "marginAvailable": live_margin,
-            "sharedRiskCeiling": ceiling,
+            "sharedRiskCeiling": ceiling_of(live_equity),
+            "sharedRiskUsed": used[False],
+            "totalRiskUsed": total[False],
         },
     }
+
+
+@app.get("/api/options/desk_status")
+async def get_options_desk_status() -> dict[str, Any]:
+    """Seller desk (NRML) why-no-trade line per underlying and book for today, from options_desk_status
+    (migration 096, written by the orchestrator's SellerDesk after every decision cycle)."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    day = _dt.now(_ZI("Asia/Kolkata")).date()
+    rows: list[dict[str, Any]] = []
+    if _db_pool is not None:
+        try:
+            for r in await _db_pool.fetch(
+                "SELECT underlying, book, refused_cycles, first_refused_at, last_reason, last_at, "
+                "last_entry_at, alerted FROM options_desk_status WHERE day = $1 ORDER BY underlying, book",
+                day,
+            ):
+                rows.append(
+                    {
+                        "underlying": r["underlying"],
+                        "book": r["book"],
+                        "refusedCycles": int(r["refused_cycles"] or 0),
+                        "firstRefusedAt": r["first_refused_at"].isoformat()
+                        if r["first_refused_at"]
+                        else None,
+                        "lastReason": r["last_reason"],
+                        "lastAt": r["last_at"].isoformat() if r["last_at"] else None,
+                        "lastEntryAt": r["last_entry_at"].isoformat()
+                        if r["last_entry_at"]
+                        else None,
+                        "alerted": bool(r["alerted"]),
+                    }
+                )
+        except Exception:
+            rows = []
+    return {"date": day.isoformat(), "rows": rows}
+
+
+def _ist_today() -> Any:
+    """The OPTIONS KILL SWITCH day: today until the F&O close, else the next trading day, so a
+    press after hours is carried to the next session instead of expiring at midnight
+    (options_kill_switch.press_day)."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.options.options_kill_switch import press_day
+
+    return press_day(_dt.now(_ZI("Asia/Kolkata")))
+
+
+@app.get("/api/options/kill_switch")
+async def get_options_kill_switch() -> dict[str, Any]:
+    """OPTIONS KILL SWITCH state (DB table options_kill_switch, migration 098): which modes have new options
+    entries blocked today, and every not-resumed press of today with its close progress."""
+    out: dict[str, Any] = {
+        "blocked": {"paper": None, "live": None},
+        "presses": [],
+        "autoResumeAt": "00:00 IST",
+        "waitsForOpen": False,
+    }
+    if _db_pool is None:
+        return out
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.db.repositories.options import OptionsRepository
+    from src.market import sessions as _ks_sessions
+    from src.options.options_kill_switch import covers
+
+    # Closes only run in the F&O session (live: no AMO -- see options_kill_switch.process).
+    out["waitsForOpen"] = not _ks_sessions.is_regular_session(
+        _dt.now(_ZI("Asia/Kolkata")), "nse_fo"
+    )
+    rows = await OptionsRepository(_db_pool).load_active_kill_switch(_ist_today())
+    for r in rows:
+        press = {
+            "id": r["id"],
+            "scope": r["scope"],
+            "status": r["status"],
+            "requestedAt": r["requested_at"].isoformat(),
+            "positionIds": r["position_ids"],
+            "result": r["result"],
+            "pause": r.get("pause_entries", True),
+        }
+        out["presses"].append(press)
+        for key, is_paper in (("paper", True), ("live", False)):
+            if not press["pause"]:
+                continue  # close-only press: blocks nothing
+            if out["blocked"][key] is None and covers(r["scope"], is_paper):
+                out["blocked"][key] = {"id": r["id"], "since": press["requestedAt"]}
+    return out
+
+
+@app.post("/api/options/kill_switch")
+async def post_options_kill_switch(body: dict[str, Any]) -> dict[str, Any]:
+    """Press the OPTIONS KILL SWITCH: body {scope: paper|live|all, positionIds: [...], confirm: "EXIT", pause: bool}.
+    With pause true, inserting the row blocks new options entries of the scope at once; with pause false (the
+    dashboard's default, operator) it only closes. The orchestrator's options loop closes the selected
+    positions within ~10 s (src/options/options_kill_switch.py)."""
+    if _db_pool is None:
+        raise HTTPException(status_code=503, detail="db_unavailable")
+    from src.options.options_kill_switch import validate_request
+
+    open_rows = await _db_pool.fetch(
+        "SELECT position_id, is_paper FROM options_positions WHERE status = 'OPEN'"
+    )
+    pause = body.get("pause") is True
+    try:
+        scope, ids = validate_request(
+            body.get("scope"),
+            body.get("positionIds", []),
+            body.get("confirm"),
+            {r["position_id"]: bool(r["is_paper"]) for r in open_rows},
+            pause,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    row_id = await _db_pool.fetchval(
+        "INSERT INTO options_kill_switch (scope, position_ids, block_day, pause_entries) "
+        "VALUES ($1, $2::jsonb, $3, $4) RETURNING id",
+        scope,
+        json.dumps(ids),
+        _ist_today(),
+        pause,
+    )
+    _log.warning(
+        "options_kill_switch_pressed id=%s scope=%s positions=%s pause=%s",
+        row_id,
+        scope,
+        ids,
+        pause,
+    )
+    return {"id": int(row_id), "scope": scope, "positionIds": ids}
+
+
+@app.post("/api/options/kill_switch/resume")
+async def post_options_kill_switch_resume(body: dict[str, Any]) -> dict[str, Any]:
+    """Resume one mode: lift today's OPTIONS KILL SWITCH entry pause for ``mode`` (live / paper / all). Positions
+    already closed stay closed; a press that paused both modes keeps the other one paused. A press of that mode
+    still closing stops its remaining closes (see resume_plan). Body ``{"confirm": "RESUME", "mode": ...}``: a JSON body forces a CORS
+    preflight, so another site open in the browser cannot fire this as a simple cross-site POST."""
+    if body.get("confirm") != "RESUME":
+        raise HTTPException(status_code=400, detail="confirm must be RESUME")
+    if _db_pool is None:
+        raise HTTPException(status_code=503, detail="db_unavailable")
+    from src.db.repositories.options import OptionsRepository
+    from src.options.options_kill_switch import resume_plan
+
+    mode = body.get("mode")
+    rows = await OptionsRepository(_db_pool).load_active_kill_switch(_ist_today())
+    try:
+        resume, narrow, busy = resume_plan(rows, str(mode))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async with _db_pool.acquire() as conn, conn.transaction():
+        if resume:
+            await conn.execute(
+                "UPDATE options_kill_switch SET resumed_at = now(), updated_at = now() WHERE id = ANY($1::bigint[])",
+                resume,
+            )
+        for rid, scope in narrow.items():
+            await conn.execute(
+                "UPDATE options_kill_switch SET scope = $2, updated_at = now() WHERE id = $1",
+                rid,
+                scope,
+            )
+    _log.warning(
+        "options_kill_switch_resumed mode=%s resumed=%s narrowed=%s stopped_closing=%s",
+        mode, resume, narrow, busy,
+    )  # fmt: skip
+    return {"mode": mode, "resumed": resume, "narrowed": narrow, "stoppedClosing": busy}
+
+
+@app.get("/api/options_giveback_shadow")
+async def get_options_giveback_shadow() -> dict[str, Any]:
+    """Multi-day giveback SHADOW (src/options/giveback_shadow.py, log only), per mode (live / paper, never mixed):
+    per rule, open seller-desk positions that would have exited, and over multi-day positions closed in the last
+    30 days: trades hit and sum(would-exit P&L - exit cost estimate - actual realised P&L). Positive = the rule
+    beat holding."""
+    from src.options import giveback_shadow as _gs
+    from src.options import seller_settings as _seller_settings
+    from src.options.short_premium import _BOOK_TYPES
+
+    raw = _seller_settings.giveback_shadow_multiday()
+    rules = [_gs.rule_key(a, g) for a, g in _gs.parse_rules(raw)]
+    out: dict[str, Any] = {"enabled": bool(rules)}
+    stats = {
+        m: {k: {"rule": k, "openHits": 0, "closedHits": 0, "ruleVsHold": 0.0} for k in rules}
+        for m in ("live", "paper")
+    }
+    closed_n = {"live": 0, "paper": 0}
+    if rules and _db_pool is not None:
+        rows = await _db_pool.fetch(
+            """SELECT is_paper, status, realized_pnl, legs->'meta'->$2::text AS gb
+                FROM options_positions
+                WHERE NOT (strategy_type = ANY($1::text[]))
+                  AND (status = 'OPEN' OR closed_at >= now() - interval '30 days')""",
+            _BOOK_TYPES,
+            _gs.META_KEY,
+        )
+        for r in rows:
+            m = "paper" if r["is_paper"] else "live"
+            gb = r["gb"]
+            gb = json.loads(gb) if isinstance(gb, str) else (gb or {})
+            is_closed = r["status"] != "OPEN" and r["realized_pnl"] is not None
+            closed_n[m] += int(is_closed)
+            for k, t in gb.items():
+                if k not in stats[m]:
+                    continue
+                if not is_closed:
+                    stats[m][k]["openHits"] += 1 if r["status"] == "OPEN" else 0
+                    continue
+                stats[m][k]["closedHits"] += 1
+                stats[m][k]["ruleVsHold"] += (
+                    float(t["pnl"]) - float(t.get("exit_cost_est") or 0) - float(r["realized_pnl"])
+                )
+    for m in ("live", "paper"):
+        out[m] = {
+            "rules": [{**v, "ruleVsHold": round(v["ruleVsHold"], 0)} for v in stats[m].values()],
+            "closedConsidered": closed_n[m],
+        }
+    return out
+
+
+@app.get("/api/options_daily_book_profit_exit")
+async def get_options_daily_book_profit_exit() -> dict[str, Any]:
+    """Options Daily Profit Exit tile: per book (paper / live) the switch, mode, target % and today's state
+    (peak margin, level touches, target hit/exit) from DB table options_daily_book_exit (written by the
+    orchestrator, src/options/options_daily_book_exit.py). The dashboard turns the % into rupee amounts with the
+    positions it already has; ``bookStrategyTypes`` says which positions count."""
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.options import book_giveback_lock as _lock
+    from src.options import options_daily_book_exit as _bx
+    from src.options import seller_settings as _seller_settings
+    from src.options.short_premium import _BOOK_TYPES
+
+    raw = _seller_settings.options_daily_book_profit_exit()
+    books, levels = _bx.parse_cfg(raw)
+    lock_rules = _lock.parse_rules(raw.get("giveback_lock_shadow"))
+    day = _dt.now(_ZI("Asia/Kolkata")).date()
+    state: dict[str, Any] = {}
+    if _db_pool is not None:
+        try:
+            for r in await _db_pool.fetch(
+                "SELECT book, peak_margin, touches, target_hit, exited FROM options_daily_book_exit WHERE day = $1",
+                day,
+            ):
+                t, h = r["touches"], r["target_hit"]
+                state[r["book"]] = {
+                    "peak_margin": float(r["peak_margin"] or 0.0),
+                    "touches": json.loads(t) if isinstance(t, str) else (t or {}),
+                    "target_hit": json.loads(h) if isinstance(h, str) else h,
+                    "exited": bool(r["exited"]),
+                }
+        except Exception:
+            state = {}
+    out: dict[str, Any] = {
+        "date": day.isoformat(),
+        "levelsPct": list(levels),
+        "bookStrategyTypes": _BOOK_TYPES,
+        "lockRules": [
+            {"rule": _lock.rule_key(a, g), "armPct": a, "givebackPct": g} for a, g in lock_rules
+        ],
+    }
+    # Seller desk carry book levels (src/options/desk_book_levels.py, DB options_desk_book_levels): the Desk bar.
+    from src.options import desk_book_levels as _desk_levels
+
+    out["deskLevelsPct"] = _desk_levels.parse_levels(_seller_settings.desk_book_levels())
+    desk_state: dict[str, Any] = {}
+    if out["deskLevelsPct"] and _db_pool is not None:
+        try:
+            for r in await _db_pool.fetch("SELECT book, state FROM options_desk_book_levels"):
+                st = r["state"]
+                desk_state[r["book"]] = json.loads(st) if isinstance(st, str) else dict(st)
+        except Exception as exc:
+            _log.warning("options_desk_book_levels_read_failed err=%s", exc)
+    # Today's once-a-minute book samples: the real day peak and when each level was first reached.
+    samples: dict[str, list[tuple[Any, float]]] = {"paper": [], "live": []}
+    if _db_pool is not None:
+        try:
+            for r in await _db_pool.fetch(
+                """SELECT book, ts, mtm FROM options_daily_book_exit_samples
+                    WHERE ts >= $1::date::timestamp AT TIME ZONE 'Asia/Kolkata' ORDER BY ts""",
+                day,
+            ):
+                samples[r["book"]].append((r["ts"], float(r["mtm"])))
+        except Exception as exc:
+            _log.warning("options_book_day_samples_failed err=%s", exc)
+    lock30d = {"paper": {}, "live": {}}
+    if lock_rules and _db_pool is not None:
+        try:
+            lock30d = await _book_lock_30d(day, lock_rules, _BOOK_TYPES)
+        except Exception as exc:
+            _log.warning("options_book_lock_30d_failed err=%s", exc)
+    # Which books can have positions at all: enabled registry rows of the book's strategies, split by their own
+    # execution_mode -- the same rule SellerDesk.strategy_is_paper applies. The tile hides an empty book.
+    has = {True: False, False: False}
+    try:
+        reg = json.loads(Path("config/strategies_registry.json").read_text(encoding="utf-8"))
+        rows = reg.get("strategies", reg) if isinstance(reg, dict) else reg
+        for r in rows if isinstance(rows, list) else []:
+            if isinstance(r, dict) and r.get("name") in _BOOK_TYPES and r.get("enabled"):
+                has[str(r.get("execution_mode", "paper")).lower() != "live"] = True
+    except Exception:
+        has = {True: True, False: True}  # unknown -> show both rather than hide a live book
+    for is_paper, key in ((True, "paper"), (False, "live")):
+        cfg = books.get(is_paper)
+        bs = state.get(key) or {}
+        out[key] = {
+            "enabled": cfg is not None,
+            "mode": cfg.mode if cfg else None,
+            "targetPct": cfg.target_pct if cfg else None,
+            "peakMargin": float(bs.get("peak_margin") or 0.0),
+            "touches": bs.get("touches") or {},
+            "targetHit": bs.get("target_hit"),
+            "exited": bool(bs.get("exited")),
+            "hasStrategies": has[is_paper],
+            "lockToday": (bs.get("touches") or {}).get(_lock.STATE_KEY) or {},
+            "lock30d": list(lock30d[key].values()),
+            "desk": desk_state.get(key) or {},
+            "dayPeak": max(
+                ({"mtm": m, "at": t.isoformat()} for t, m in samples[key]),
+                key=lambda x: x["mtm"],
+                default=None,
+            ),
+            "reached": _bx.reached_levels(
+                samples[key], levels, float(bs.get("peak_margin") or 0.0)
+            ),
+        }
+    return out
+
+
+async def _book_lock_30d(
+    today: Any, rules: list[tuple[float, float]], book_types: list[str]
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Profit-lock SHADOW result per book per rule over the last 30 days before today (src/options/
+    book_giveback_lock.py): days with the book traded and fully closed, days the rule fired, and
+    sum((MTM at fire - exit cost) - actual day P&L). Day P&L = DB realised P&L of book positions opened that
+    IST day; a day with a book position still open, or from before the shadow ran, is skipped."""
+    from src.options import book_giveback_lock as _lock
+
+    pnl_rows = await _db_pool.fetch(
+        """SELECT (opened_at AT TIME ZONE 'Asia/Kolkata')::date AS d, is_paper,
+                  SUM(realized_pnl) AS pnl, BOOL_OR(status = 'OPEN') AS any_open
+             FROM options_positions
+            WHERE strategy_type = ANY($1::text[]) AND opened_at >= now() - interval '31 days'
+            GROUP BY 1, 2""",
+        book_types,
+    )
+    day_pnl = {
+        (r["d"], "paper" if r["is_paper"] else "live"): float(r["pnl"] or 0.0)
+        for r in pnl_rows
+        if not r["any_open"] and r["d"] < today
+    }
+    state_rows = await _db_pool.fetch(
+        "SELECT day, book, touches FROM options_daily_book_exit WHERE day < $1 AND day >= $1 - 30",
+        today,
+    )
+    fired_by: dict[
+        tuple[Any, str], dict[str, Any]
+    ] = {}  # only days the shadow was tracking (has a peak)
+    for r in state_rows:
+        t = r["touches"]
+        t = json.loads(t) if isinstance(t, str) else (t or {})
+        lock_state = t.get(_lock.STATE_KEY) or {}
+        if "peak" in lock_state:
+            fired_by[(r["day"], r["book"])] = lock_state.get("fired") or {}
+    out: dict[str, dict[str, dict[str, Any]]] = {"paper": {}, "live": {}}
+    for book in ("paper", "live"):
+        for a, g in rules:
+            k = _lock.rule_key(a, g)
+            out[book][k] = {"rule": k, "days": 0, "firedDays": 0, "lockVsHold": 0.0}
+        for (d, b), pnl in day_pnl.items():
+            if b != book or (d, b) not in fired_by:
+                continue
+            fired = fired_by[(d, b)]
+            for k, st in out[book].items():
+                st["days"] += 1
+                if k in fired:
+                    st["firedDays"] += 1
+                    st["lockVsHold"] += _lock.lock_vs_hold(fired[k], pnl)
+        for st in out[book].values():
+            st["lockVsHold"] = round(st["lockVsHold"], 0)
+    return out
 
 
 @app.get("/api/gtt")
@@ -1386,6 +1905,14 @@ async def get_global_indices_endpoint() -> dict[str, Any]:
     from src.market_data.global_indices import get_global_indices
 
     return await get_global_indices()
+
+
+@app.get("/api/market_clock")
+async def get_market_clock() -> dict[str, Any]:
+    """Market state and next exchange event for the header clock. Display only."""
+    from src.market.clock import market_clock
+
+    return market_clock(datetime.now(UTC))
 
 
 @app.get("/api/option_chain")
@@ -1605,7 +2132,7 @@ async def get_health_overview() -> list[dict[str, Any]]:
                     "invariantId": r["invariant_id"],
                     "severity": r["severity"],
                     "message": r["message"],
-                    "openedAt": str(r["opened_at"]),
+                    "openedAt": str(r["created_at"]),
                 }
         except Exception as exc:
             _log.warning("health_overview_incidents_fetch_failed err=%s", str(exc)[:160])
@@ -1708,25 +2235,443 @@ async def get_scanner() -> dict[str, Any]:
 
 @app.get("/api/alerts")
 async def get_alerts() -> list[Any]:
-    if _db_pool is not None:
-        try:
-            from src.db.repositories.supervisor import SupervisorRepository
+    """Alerts page feed: alerts.json only.
 
-            rows = await SupervisorRepository(_db_pool).open_incidents()
-            if rows:
-                return [
-                    {
-                        "id": str(r["id"]),
-                        "tier": r["severity"],
-                        "message": r["message"],
-                        "acknowledged": False,
-                        "ts": str(r["opened_at"]),
-                    }
-                    for r in rows
-                ]
-        except Exception:
-            pass
+    Open DB incidents (runtime_incidents) are deliberately NOT merged in: that table holds months of
+    old strategy-health rows that never close, and showing them floods the page and pins the tab badge.
+    """
     return _read_log("alerts.json", [])
+
+
+# --- Watcher (read-only process that checks the live system): status, incidents, coverage ---------------
+# Writes touch only runtime_incidents rows with source = 'watcher', watcher_state rows (mode and fix
+# switches) and watcher_fix_requests inserts ("Fix now"); every statement is parameterised.
+
+_WATCHER_HEARTBEAT_SQL = (
+    "SELECT EXTRACT(EPOCH FROM (now() - last_beat))::float8 AS age "
+    "FROM engine_heartbeats WHERE engine_name = 'watcher'"
+)
+_WATCHER_CHECKS_SQL = (
+    "SELECT check_id, grp, status, last_run, findings, detail, "
+    "EXTRACT(EPOCH FROM (now() - last_run))::float8 AS age_s FROM watcher_check_runs "
+    "ORDER BY grp, check_id"
+)
+_WATCHER_OPEN_COUNT_SQL = (
+    "SELECT severity, count(*) AS n FROM runtime_incidents "
+    "WHERE source = 'watcher' AND lifecycle = 'OPEN' "
+    "AND (muted_until IS NULL OR muted_until <= now()) GROUP BY severity"
+)
+_WATCHER_OPEN_SEGMENT_SQL = (
+    "SELECT invariant_id, severity, evidence FROM runtime_incidents "
+    "WHERE source = 'watcher' AND lifecycle = 'OPEN' "
+    "AND (muted_until IS NULL OR muted_until <= now())"
+)
+_WATCHER_MUTED_SQL = (
+    "SELECT invariant_id FROM runtime_incidents "
+    "WHERE source = 'watcher' AND lifecycle = 'NOT_A_BUG' AND muted_until > now()"
+)
+_WATCHER_STATE_SQL = (
+    "SELECT key, value FROM watcher_state WHERE key = 'mode' OR key LIKE 'fix_on:%'"
+)
+_WATCHER_INCIDENT_COLS = (
+    "id, invariant_id, severity, mode, message, evidence, created_at, last_seen, occurrences, "
+    "acknowledged_at, lifecycle, notified_at"
+)
+_WATCHER_INCIDENTS_SQL = {
+    "open": f"SELECT {_WATCHER_INCIDENT_COLS} FROM runtime_incidents "  # noqa: S608
+    "WHERE source = 'watcher' AND lifecycle = 'OPEN' ORDER BY created_at DESC LIMIT 200",
+    "recent": f"SELECT {_WATCHER_INCIDENT_COLS} FROM runtime_incidents "  # noqa: S608
+    "WHERE source = 'watcher' AND created_at >= now() - interval '7 days' "
+    "ORDER BY created_at DESC LIMIT 200",
+}
+_WATCHER_ACK_SQL = (
+    "UPDATE runtime_incidents SET acknowledged_at = COALESCE(acknowledged_at, now()), "
+    "updated_at = now() WHERE id = $1 AND source = 'watcher' "
+    "RETURNING id, lifecycle, acknowledged_at"
+)
+_WATCHER_RESOLVE_SQL = (
+    "UPDATE runtime_incidents SET lifecycle = 'RESOLVED', resolved_at = now(), updated_at = now() "
+    "WHERE id = $1 AND source = 'watcher' AND lifecycle <> 'RESOLVED' RETURNING id"
+)
+_WATCHER_NOT_A_BUG_SQL = (
+    "UPDATE runtime_incidents SET lifecycle = 'NOT_A_BUG', mute_reason = $2, "
+    "muted_until = now() + make_interval(days => $3), updated_at = now() "
+    "WHERE id = $1 AND source = 'watcher' AND lifecycle <> 'RESOLVED' RETURNING id, muted_until"
+)
+_WATCHER_LIFECYCLE_SQL = (
+    "SELECT lifecycle FROM runtime_incidents WHERE id = $1 AND source = 'watcher'"
+)
+
+
+def _watcher_cfg() -> Any:
+    from src.watcher.config import load_watcher_config
+
+    return load_watcher_config()
+
+
+def _watcher_unavailable(what: str) -> JSONResponse:
+    """503 with a plain message: an empty success would read as "all fine"."""
+    return JSONResponse(status_code=503, content={"error": f"watcher data unavailable: {what}"})
+
+
+def _watcher_failed(what: str, exc: Exception) -> JSONResponse:
+    # The response never carries the exception text (a DB error can hold the connection string).
+    _log.warning("watcher_api_failed what=%s err=%s: %s", what, type(exc).__name__, str(exc)[:160])
+    return _watcher_unavailable(what)
+
+
+def _iso(value: Any) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+@app.get("/api/watcher/status")
+async def get_watcher_status() -> Any:
+    """Watcher health: ``enabled`` (config, so "switched off" differs from "down"), ``alive``
+    (heartbeat newer than heartbeat_dead_s), every registered check with a status from
+    ``statusList``, open watcher incidents by severity and one tile per dashboard segment
+    (``segments``). Only OK on a fresh run of an enabled
+    check while the watcher is enabled and alive is healthy; everything else says why not
+    (NOT_WATCHED, STALE, NO_RUN, NOT_JUDGED, UNKNOWN, FINDING)."""
+    if _db_pool is None:
+        return _watcher_unavailable("database not connected")
+    try:
+        from src.watcher.checks import ALL_CHECKS
+        from src.watcher.coverage import enabled_check_ids
+        from src.watcher.segments import CHECK_SEGMENTS
+        from src.watcher.status import STATUSES, display_status, fix_summary, segment_summary
+
+        cfg = _watcher_cfg()
+        on = enabled_check_ids(cfg.checks)
+        hb = await _db_pool.fetchrow(_WATCHER_HEARTBEAT_SQL)
+        runs = {r["check_id"]: r for r in await _db_pool.fetch(_WATCHER_CHECKS_SQL)}
+        counts = await _db_pool.fetch(_WATCHER_OPEN_COUNT_SQL)
+        open_incidents = await _db_pool.fetch(_WATCHER_OPEN_SEGMENT_SQL)
+        muted_incidents = await _db_pool.fetch(_WATCHER_MUTED_SQL)
+        state = {r["key"]: r["value"] for r in await _db_pool.fetch(_WATCHER_STATE_SQL)}
+    except Exception as exc:
+        return _watcher_failed("status", exc)
+    age = float(hb["age"]) if hb is not None and hb["age"] is not None else None
+    alive = age is not None and age <= cfg.heartbeat_dead_s
+    open_by_sev = {"P1": 0, "P2": 0, "P3": 0}
+    for r in counts:
+        if r["severity"] in open_by_sev:
+            open_by_sev[r["severity"]] = int(r["n"])
+    checks = []
+    for c in ALL_CHECKS:
+        run = runs.pop(c.id, None)
+        status = display_status(
+            run["status"] if run else None,
+            run["age_s"] if run else None,
+            c.interval_s,
+            watcher_enabled=cfg.enabled,
+            check_enabled=c.id in on,
+            alive=alive,
+        )
+        checks.append((c.id, c.group, status, run))
+    # Rows of checks that no longer exist: shown, never as healthy.
+    checks += [(i, r["grp"], "NOT_WATCHED", r) for i, r in runs.items()]
+    return {
+        "enabled": cfg.enabled,
+        "alive": alive,
+        "heartbeatAgeS": age,
+        "statusList": list(STATUSES),
+        "checks": [
+            {
+                "checkId": cid,
+                "group": grp,
+                "status": status,
+                "lastRun": _iso(run["last_run"]) if run else None,
+                "findings": run["findings"] if run else None,
+                "detail": run["detail"] if run else None,
+                "segments": list(CHECK_SEGMENTS.get(cid, ())),
+            }
+            for cid, grp, status, run in sorted(checks, key=lambda x: (x[1], x[0]))
+        ],
+        "open": open_by_sev,
+        "segments": segment_summary(
+            {cid: status for cid, _, status, _ in checks},
+            open_incidents,
+            [c.id for c in ALL_CHECKS],
+            muted_incidents=muted_incidents,
+            check_findings={cid: run["findings"] for cid, _, _, run in checks if run},
+        ),
+        **fix_summary(cfg.fix.enabled, state),
+    }
+
+
+async def _watcher_set_state(key: str, value: str) -> JSONResponse | None:
+    """Store one watcher_state value. Returns a 503 response on failure, else None."""
+    if _db_pool is None:
+        return _watcher_unavailable("database not connected")
+    try:
+        from src.watcher.store import IncidentStore
+
+        await IncidentStore(_db_pool).set_state(key, value)
+    except Exception as exc:
+        return _watcher_failed("settings update", exc)
+    return None
+
+
+@app.post("/api/watcher/mode")
+async def post_watcher_mode(body: dict[str, Any]) -> Any:
+    """Set the watcher mode. Body ``{"mode": "alert"|"fix", "confirm": bool}``. ``fix`` needs
+    ``fix.enabled`` in config/watcher.json (read now, so no restart) and ``confirm: true``;
+    ``alert`` is always allowed."""
+    from src.watcher.settings import MODE_KEY, MODES
+
+    mode = body.get("mode")
+    if mode not in MODES:
+        raise HTTPException(status_code=422, detail="mode must be alert or fix")
+    if mode == "fix":
+        try:
+            master = _watcher_cfg().fix.enabled is True
+        except Exception as exc:
+            _log.warning("watcher_api_failed what=config err=%s", type(exc).__name__)
+            master = False
+        if not master:
+            raise HTTPException(
+                status_code=409,
+                detail="Fix mode is switched off in config/watcher.json (fix.enabled is not true)",
+            )
+        if body.get("confirm") is not True:
+            raise HTTPException(status_code=400, detail="fix mode needs confirm: true")
+    failed = await _watcher_set_state(MODE_KEY, mode)
+    return failed if failed is not None else {"mode": mode}
+
+
+@app.post("/api/watcher/fix_actions/{key}")
+async def post_watcher_fix_action(key: str, body: dict[str, Any]) -> Any:
+    """Switch one fix action on or off. Body ``{"on": bool}``. A switch alone runs nothing: the
+    config switch and fix mode must be on too."""
+    from src.watcher.settings import FIX_ACTIONS, switch_key
+
+    if key not in FIX_ACTIONS:
+        raise HTTPException(status_code=404, detail="no such fix action")
+    on = body.get("on")
+    if not isinstance(on, bool):
+        raise HTTPException(status_code=422, detail="on must be true or false")
+    failed = await _watcher_set_state(switch_key(key), "1" if on else "0")
+    return failed if failed is not None else {"key": key, "on": on}
+
+
+@app.get("/api/watcher/incidents")
+async def get_watcher_incidents(state: str = "open") -> Any:
+    """Watcher incidents, newest first (max 200): ``state=open`` or ``recent`` (last 7 days)."""
+    if state not in _WATCHER_INCIDENTS_SQL:
+        raise HTTPException(status_code=422, detail="state must be open or recent")
+    if _db_pool is None:
+        return _watcher_unavailable("database not connected")
+    try:
+        rows = await _db_pool.fetch(_WATCHER_INCIDENTS_SQL[state])
+    except Exception as exc:
+        return _watcher_failed("incidents", exc)
+    out = []
+    for r in rows:
+        evidence = r["evidence"]
+        if isinstance(evidence, str):
+            try:
+                evidence = json.loads(evidence)
+            except ValueError:
+                pass  # keep the raw text rather than hide it
+        out.append(
+            {
+                "id": r["id"],
+                "checkId": r["invariant_id"],
+                "severity": r["severity"],
+                "mode": r["mode"],
+                "message": r["message"],
+                "evidence": evidence,
+                "createdAt": _iso(r["created_at"]),
+                "lastSeen": _iso(r["last_seen"]),
+                "occurrences": r["occurrences"],
+                "acknowledgedAt": _iso(r["acknowledged_at"]),
+                "lifecycle": r["lifecycle"],
+                "notifiedAt": _iso(r["notified_at"]),
+            }
+        )
+    return out
+
+
+async def _watcher_update(sql: str, incident_id: int, *args: Any) -> Any:
+    """Run one UPDATE on a watcher row and return its row (or a 503 response). No row means 404
+    when no source = 'watcher' row has this id, else 409 (the row is already resolved)."""
+    if not 0 < incident_id < 2**63:  # outside bigint: no such row, and the DB would reject it
+        raise HTTPException(status_code=404, detail="no such watcher incident")
+    if _db_pool is None:
+        return _watcher_unavailable("database not connected")
+    try:
+        row = await _db_pool.fetchrow(sql, incident_id, *args)
+        current = (
+            await _db_pool.fetchrow(_WATCHER_LIFECYCLE_SQL, incident_id) if row is None else None
+        )
+    except Exception as exc:
+        return _watcher_failed("incident update", exc)
+    if row is not None:
+        return row
+    if current is None:
+        raise HTTPException(status_code=404, detail="no such watcher incident")
+    raise HTTPException(status_code=409, detail="incident is already resolved")
+
+
+@app.post("/api/watcher/incidents/{incident_id}/ack")
+async def post_watcher_incident_ack(incident_id: int) -> Any:
+    """Acknowledge a watcher incident (repeating it keeps the first time)."""
+    row = await _watcher_update(_WATCHER_ACK_SQL, incident_id)
+    if isinstance(row, JSONResponse):
+        return row
+    return {
+        "id": row["id"],
+        "lifecycle": row["lifecycle"],
+        "acknowledgedAt": _iso(row["acknowledged_at"]),
+    }
+
+
+@app.post("/api/watcher/incidents/{incident_id}/resolve")
+async def post_watcher_incident_resolve(incident_id: int) -> Any:
+    """Mark a watcher incident RESOLVED. If the fault is still there the watcher opens a new one."""
+    row = await _watcher_update(_WATCHER_RESOLVE_SQL, incident_id)
+    if isinstance(row, JSONResponse):
+        return row
+    return {"id": row["id"], "lifecycle": "RESOLVED"}
+
+
+@app.post("/api/watcher/incidents/{incident_id}/not-a-bug")
+async def post_watcher_incident_not_a_bug(incident_id: int, body: dict[str, Any]) -> Any:
+    """Mute a watcher incident as NOT_A_BUG. Body ``{"reason": str, "days": 1-90}``; the watcher
+    stays quiet about the same finding until the mute ends."""
+    reason = body.get("reason")
+    days = body.get("days")
+    if not isinstance(reason, str) or not reason.strip():
+        raise HTTPException(status_code=422, detail="reason is required")
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 90:
+        raise HTTPException(status_code=422, detail="days must be a whole number from 1 to 90")
+    row = await _watcher_update(_WATCHER_NOT_A_BUG_SQL, incident_id, reason.strip()[:500], days)
+    if isinstance(row, JSONResponse):
+        return row
+    return {"id": row["id"], "lifecycle": "NOT_A_BUG", "mutedUntil": _iso(row["muted_until"])}
+
+
+_WATCHER_INCIDENT_CHECK_SQL = (
+    "SELECT invariant_id FROM runtime_incidents WHERE id = $1 AND source = 'watcher'"
+)
+_WATCHER_FIX_REFUSALS = {
+    "not_open": "the incident is not open (resolved or muted)",
+    "busy": "a fix for this problem is already requested or is waiting to be verified",
+    "tries_used": "today's fix tries for this problem are used up",
+}
+
+
+@app.post("/api/watcher/incidents/{incident_id}/fix")
+async def post_watcher_incident_fix(incident_id: int) -> Any:
+    """ "Fix now": queue the fix action of one incident for the engine. Same gates, deny list and
+    daily tries as the watcher's own requests. 404 unknown id, 422 the check has no fix action,
+    403 a gate is closed, 409 tries used, already requested or incident not open."""
+    if not 0 < incident_id < 2**63:
+        raise HTTPException(status_code=404, detail="no such watcher incident")
+    if _db_pool is None:
+        return _watcher_unavailable("database not connected")
+    from datetime import UTC, datetime
+
+    from src.watcher.fixer import FixRequests
+    from src.watcher.settings import action_for, fix_denial
+    from src.watcher.store import IncidentStore
+
+    try:
+        row = await _db_pool.fetchrow(_WATCHER_INCIDENT_CHECK_SQL, incident_id)
+    except Exception as exc:
+        return _watcher_failed("fix request", exc)
+    if row is None:
+        raise HTTPException(status_code=404, detail="no such watcher incident")
+    action = action_for(row["invariant_id"])
+    if action is None:
+        raise HTTPException(status_code=422, detail="this check has no fix action")
+    try:
+        cfg = _watcher_cfg()
+    except Exception as exc:
+        _log.warning("watcher_api_failed what=config err=%s", type(exc).__name__)
+        raise HTTPException(status_code=403, detail="config/watcher.json cannot be read") from exc
+    if cfg.enabled is not True:
+        # Switched off, nothing expires or reports a request, so none may be queued.
+        raise HTTPException(
+            status_code=403,
+            detail="The watcher is switched off in config/watcher.json (enabled is false)",
+        )
+    denial = await fix_denial(cfg, IncidentStore(_db_pool), action)
+    if denial is not None:
+        raise HTTPException(status_code=403, detail=denial)
+    try:
+        made = await FixRequests(_db_pool).request(
+            incident_id, action, "dashboard", datetime.now(UTC), cfg.fix
+        )
+    except Exception as exc:
+        return _watcher_failed("fix request", exc)
+    if made.outcome == "created":
+        return {"id": made.id, "incidentId": incident_id, "action": action, "status": "PENDING"}
+    if made.outcome == "no_incident":
+        raise HTTPException(status_code=404, detail="no such watcher incident")
+    raise HTTPException(status_code=409, detail=_WATCHER_FIX_REFUSALS[made.outcome])
+
+
+@app.get("/api/watcher/fix_requests")
+async def get_watcher_fix_requests(limit: int = 20) -> Any:
+    """Fix requests, newest first: what was asked for, by whom, and how it ended."""
+    if not 1 <= limit <= 200:
+        raise HTTPException(status_code=422, detail="limit must be from 1 to 200")
+    if _db_pool is None:
+        return _watcher_unavailable("database not connected")
+    try:
+        from src.watcher.fixer import FixRequests
+
+        rows = await FixRequests(_db_pool).recent(limit)
+    except Exception as exc:
+        return _watcher_failed("fix requests", exc)
+    return [
+        {
+            "id": r["id"],
+            "incidentId": r["incident_id"],
+            "action": r["action"],
+            "requestedBy": r["requested_by"],
+            "status": r["status"],
+            "createdAt": _iso(r["created_at"]),
+            "finishedAt": _iso(r["finished_at"]),
+            "result": r["result"],
+            "outcomeNotifiedAt": _iso(r["outcome_notified_at"]),
+        }
+        for r in rows
+    ]
+
+
+@app.get("/api/watcher/coverage")
+def get_watcher_coverage() -> Any:
+    """What is and is not watched: every item with its status (COVERED, PARTIAL, NOT_WATCHED), its
+    checks and their on/off flags or its reason, counts per kind, totals, and the NOT WATCHED and
+    PARTIAL items per kind. With the watcher switched off in config nothing is covered.
+    A plain ``def`` on purpose: it re-reads source files, so FastAPI runs it in a thread pool."""
+    try:
+        from src.watcher.coverage import coverage_report, enabled_check_ids, summarize
+
+        cfg = _watcher_cfg()
+        items = coverage_report(
+            enabled_checks=enabled_check_ids(cfg.checks), watcher_enabled=cfg.enabled
+        )
+    except Exception as exc:
+        return _watcher_failed("coverage", exc)
+    return {
+        "enabled": cfg.enabled,
+        "items": [
+            {
+                "kind": i.kind,
+                "name": i.name,
+                "status": i.status,
+                "checkId": i.check_id,
+                "checks": [{"id": k, "enabled": on} for k, on in i.checks],
+                "reason": i.reason,
+                "note": i.note,
+            }
+            for i in items
+        ],
+        **summarize(items),
+    }
 
 
 @app.get("/api/strategies")
@@ -1939,7 +2884,18 @@ def get_weekly_pnl() -> dict[str, Any]:
     return _read_cache(
         "weekly_pnl.json",
         8 * 86400,
-        {"weeks": {}, "consecutive_negative": 0, "halt_threshold": 4, "halted": False},
+        {
+            "halt_enabled": True,
+            "halted": False,
+            "lookback_days": 28,
+            "max_loss_pct": 3.0,
+            "live_pnl_window": 0.0,
+            "live_loss_limit": 0.0,
+            "paper_weeks": {},
+            "paper_consecutive_negative": 0,
+            "paper_warn_threshold": 4,
+            "paper_warning": False,
+        },
     )
 
 
@@ -2469,9 +3425,7 @@ async def get_attribution(mode: str = "live") -> list[dict[str, Any]]:
                 "maxDrawdown": _max_drawdown_pct(pnl_r),
                 "sharpeRatio": _sharpe_ratio(pnl_r),
                 "attributions": attributions,
-                "recommendations": _strategy_recommendations(
-                    win_rate, profit_factor, by_regime, n
-                ),
+                "recommendations": _strategy_recommendations(win_rate, profit_factor, by_regime, n),
             }
         )
     return out
@@ -2842,9 +3796,10 @@ async def get_closed_positions(mode: str = "all") -> list[Any]:
 
         def _closed_sql(col: str, table: str = table) -> str:
             return f"""
-                SELECT symbol, direction, quantity, fill_price, exit_price,
+                SELECT agent_trade_id, symbol, direction, quantity, fill_price, exit_price,
                        pnl_realized, strategy_name, entry_timestamp, exit_timestamp,
-                       partial_qty_booked, {col}
+                       partial_qty_booked, partial_pnl_booked, charges_breakdown,
+                       exit_reason, {col}
                   FROM {table}
                  WHERE order_state = 'CLOSED'
                    AND (exit_timestamp AT TIME ZONE 'Asia/Kolkata')::date
@@ -2870,15 +3825,75 @@ async def get_closed_positions(mode: str = "all") -> list[Any]:
                     "entryPrice": float(r["fill_price"] or 0),
                     "exitPrice": float(r["exit_price"] or 0),
                     "pnl": float(r["pnl_realized"] or 0),
+                    # pnl above already INCLUDES these (net of charges); shown so the tab
+                    # can say what part of the total came from earlier partial exits.
+                    "partialPnlBooked": float(r.get("partial_pnl_booked") or 0),
+                    "partialQtyBooked": int(r.get("partial_qty_booked") or 0),
+                    "charges": _charges_total(r.get("charges_breakdown")),
+                    "exitReason": r.get("exit_reason") or "",
                     "strategy": r["strategy_name"] or "",
                     "entryAt": str(r["entry_timestamp"]) if r["entry_timestamp"] else "",
                     "closedAt": str(r["exit_timestamp"]) if r["exit_timestamp"] else "",
                     "paper": is_paper,
                     "exec_broker": _exec_broker_label(r, is_paper),
+                    "_tid": r.get("agent_trade_id"),
                 }
             )
     out.sort(key=lambda x: x["closedAt"], reverse=True)
-    return out[:50]
+    out = out[:50]
+    await _attach_exit_legs(out)
+    return out
+
+
+def _charges_total(raw: Any) -> float | None:
+    """Sum of a trade's cumulative `charges_breakdown` (JSONB, may arrive as str); None if absent."""
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        return round(sum(float(v) for v in data.values()), 2)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+async def _attach_exit_legs(rows: list[dict[str, Any]]) -> None:
+    """Give each closed row its exit legs (partials + final) and qty-weighted avg exit,
+    from the append-only `trade_executions` ledger. `exitPrice` is only the LAST leg, which
+    misstates the exit of a trade that scaled out. Rows with no ledger legs (older trades)
+    fall back to `exitPrice`."""
+    tids = [r.pop("_tid") for r in rows]
+    legs: dict[str, list[dict[str, float]]] = {}
+    ids = [t for t in tids if t]
+    if ids and _db_pool is not None:
+        try:
+            recs = await _db_pool.fetch(
+                """
+                SELECT trade_id, quantity, price FROM trade_executions
+                 WHERE trade_id = ANY($1::text[])
+                   AND event IN ('PARTIAL_EXIT', 'FINAL_EXIT')
+                   AND quantity IS NOT NULL AND price IS NOT NULL
+                 ORDER BY occurred_at, id
+                """,
+                ids,
+            )
+            for x in recs:
+                legs.setdefault(x["trade_id"], []).append(
+                    {"qty": int(x["quantity"]), "price": float(x["price"])}
+                )
+        except Exception as exc:
+            _log.warning("closed_exit_legs_failed err=%s: %s", type(exc).__name__, exc)
+    for r, tid in zip(rows, tids, strict=True):
+        trade_legs = legs.get(tid, []) if tid else []
+        total_qty = sum(leg["qty"] for leg in trade_legs)
+        # An incomplete ledger (legs not adding up to the full size) would give a wrong
+        # average, so it is only trusted when it accounts for every share.
+        complete = total_qty > 0 and total_qty == r["quantity"]
+        r["exits"] = trade_legs if complete else []
+        r["avgExitPrice"] = (
+            round(sum(leg["qty"] * leg["price"] for leg in trade_legs) / total_qty, 2)
+            if complete
+            else r["exitPrice"]
+        )
 
 
 @app.get("/api/executions")
@@ -3197,6 +4212,31 @@ def _closed_leg_rows(raw_legs: Any) -> tuple[list[dict[str, Any]], float]:
     return rows, total
 
 
+def _lock_trail_state(raw_legs: Any) -> dict[str, float | None]:
+    """Lock & Trail state for positions that carry it (meta["mtm"]["lock_trigger"] > 0 -- the index
+    straddles): lockTrigger = Total MTM that arms the lock, lockedPnl = the current floor (None until
+    armed). Empty for every other position, so the dashboard shows the tile only where it applies."""
+    try:
+        legs = json.loads(raw_legs) if isinstance(raw_legs, str) else (raw_legs or {})
+    except (TypeError, ValueError):
+        return {}
+    meta = legs.get("meta") or {}
+    trigger = float((meta.get("mtm") or {}).get("lock_trigger") or 0)
+    if trigger <= 0:
+        return {}
+    floor = meta.get("_mtm_floor")
+    return {"lockTrigger": trigger, "lockedPnl": float(floor) if floor is not None else None}
+
+
+def _option_meta(raw_legs: Any) -> dict[str, Any]:
+    """``legs.meta`` of an options position row ({} when absent or unreadable)."""
+    try:
+        legs = json.loads(raw_legs) if isinstance(raw_legs, str) else (raw_legs or {})
+    except (TypeError, ValueError):
+        return {}
+    return dict(legs.get("meta") or {})
+
+
 def _flat_option_legs(raw_legs: Any) -> list[dict[str, Any]]:
     """`legs` JSONB comes back from asyncpg as a str, same as everywhere else
     this column is read (see SellerDesk.restore_positions) -- not auto-decoded."""
@@ -3245,17 +4285,19 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
     try:
         rows = await _fetch_exec_broker_aware(
             "options_positions",
-            lambda col: f"""
+            lambda col: (
+                f"""
             SELECT position_id, underlying, strategy_type, status, legs, expiry,
                    dte_at_entry, lot_size_at_entry, net_credit, max_loss, max_profit,
                    entry_margin, entry_delta, entry_gamma, entry_theta, entry_vega,
-                   realized_pnl, exit_reason, opened_at, closed_at, is_paper, {col}
+                   realized_pnl, exit_reason, opened_at, closed_at, is_paper, peak_unrealized_pnl, {col}
               FROM options_positions
              WHERE opened_at >= NOW() - INTERVAL '30 days'
                {today_only}
              ORDER BY opened_at DESC
              LIMIT 200
-            """,  # noqa: S608
+            """  # noqa: S608
+            ),
         )
     except Exception:
         return []
@@ -3285,6 +4327,7 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
     from src.options.position_analytics import (
         compute_breakevens,
         compute_exit_levels,
+        compute_payoff,
         compute_pop,
     )
     from src.options.seller_desk import _registry_strategy_for
@@ -3396,6 +4439,7 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
                 float(r["net_credit"] or 0),
                 max_profit,
                 float(r["entry_margin"]) if r["entry_margin"] is not None else None,
+                meta=_option_meta(r["legs"]),
             )
             if closed_leg_rows and exit_levels.get("stopAmount") is not None:
                 max_loss = max(0.0, float(exit_levels["stopAmount"] or 0) - closed_legs_pnl)
@@ -3408,7 +4452,11 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
             {
                 "breakeven": compute_breakevens(legs, float(r["net_credit"] or 0), spot),
                 "pop": compute_pop(r["strategy_type"], legs),
+                "payoff": compute_payoff(legs, booked_pnl, spot, r["strategy_type"])
+                if is_open
+                else [],
                 **exit_levels,
+                **_lock_trail_state(r["legs"]),
                 "todayPnl": today_pnl,
                 "bookedPnl": booked_pnl,
                 "unbookedPnl": unbooked_pnl,
@@ -3425,6 +4473,12 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
                 "netCredit": float(r["net_credit"]) if r["net_credit"] is not None else 0.0,
                 "maxLoss": max_loss,
                 "maxProfit": max_profit,
+                # best open P&L since entry (desk 5-min sweep); the Desk bar's peak for a multi-day position
+                "peakPnl": (
+                    float(r["peak_unrealized_pnl"])
+                    if r.get("peak_unrealized_pnl") is not None
+                    else None
+                ),
                 "entryMargin": float(r["entry_margin"]) if r["entry_margin"] is not None else None,
                 "entryGreeks": {
                     "delta": float(r["entry_delta"]) if r["entry_delta"] is not None else None,
@@ -3447,6 +4501,69 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
     return out
 
 
+@app.get("/api/options/orders")
+async def get_options_orders(ltp: bool = True) -> dict[str, Any]:
+    """TODAY's (IST) orders of the positions the Options Trading tab shows (open + closed today,
+    paper AND live -- the same rows as /api/options_positions?closed=today), derived from each
+    position's legs by src/options/orders_view.py. A per-day order book like the broker's: it
+    empties at 00:00 IST, and a position carried from an earlier day shows only the orders placed
+    today (e.g. its exit), never its old entry. Each order carries its charges (live: the broker holding
+    the position; paper: charges.json paper_rates_broker) and the contract's current LTP.
+    `adjusted` lists positions whose rolled legs are no longer in `legs` (their roll orders are
+    not in this list). ltp=0 skips the price lookup (every `ltp` is None): the dashboard's
+    order toasts need only the orders, and a cold price fetch once took 9.6 s."""
+    if _db_pool is None:
+        return {"orders": [], "adjusted": []}
+    try:
+        rows = await _fetch_exec_broker_aware(
+            "options_positions",
+            lambda col: (
+                f"""
+            SELECT position_id, legs, opened_at, closed_at, exit_reason, is_paper,
+                   adjustments_count, {col}
+              FROM options_positions
+             WHERE opened_at >= NOW() - INTERVAL '30 days'
+               AND (status = 'OPEN' OR (closed_at AT TIME ZONE 'Asia/Kolkata')::date
+                    = (NOW() AT TIME ZONE 'Asia/Kolkata')::date)
+             ORDER BY opened_at DESC
+             LIMIT 200
+            """  # noqa: S608
+            ),
+        )
+    except Exception as exc:
+        _log.warning("options_orders_fetch_failed err=%s", str(exc)[:160])
+        return {"orders": [], "adjusted": []}
+
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.options.orders_view import ist_day, order_time, position_orders
+    from src.risk.real_pnl import active_broker
+
+    paper_broker = active_broker(for_paper=True)
+    today = datetime.now(_ZI("Asia/Kolkata")).date()
+    orders: list[dict[str, Any]] = []
+    for r in rows:
+        row = dict(r)
+        broker = paper_broker if row["is_paper"] else (_exec_broker_label(row, False) or "kite")
+        orders.extend(o for o in position_orders(row, broker) if ist_day(o) == today)
+
+    symbols = sorted({o["tradingsymbol"] for o in orders if o["tradingsymbol"]})
+    prices: dict[str, Any] = {}
+    if symbols and ltp:
+        try:
+            prices = await _access().ltp(symbols)
+        except Exception:
+            prices = {}
+    for o in orders:
+        tick = prices.get(o["tradingsymbol"])
+        o["ltp"] = (
+            float(tick["last_price"]) if tick and tick.get("last_price") is not None else None
+        )
+    orders.sort(key=order_time, reverse=True)
+    adjusted = [str(r["position_id"]) for r in rows if int(r["adjustments_count"] or 0) > 0]
+    return {"orders": orders, "adjusted": adjusted}
+
+
 def _report_leg(lg: dict[str, Any]) -> dict[str, Any]:
     """One closed leg for Reports. exit/pnl are None for closes made before
     per-leg exit prices were persisted -- the total can't be split back."""
@@ -3466,6 +4583,8 @@ def _report_leg(lg: dict[str, Any]) -> dict[str, Any]:
         "quantity": qty,
         "premium": entry,
         "exitPremium": float(exit_px) if exit_px is not None else None,
+        # Set only for legs exited on their own; others closed with the structure (closedAt).
+        "exitAt": str(lg["exit_at"]) if lg.get("exit_at") else None,
         "pnl": pnl,
     }
 
@@ -3473,19 +4592,18 @@ def _report_leg(lg: dict[str, Any]) -> dict[str, Any]:
 async def _closed_history_rows(
     mode: str, date_from: str | None, date_to: str | None
 ) -> list[dict[str, Any]]:
-    """Closed trades (equity + options) for ONE mode, exited before today (IST).
+    """Closed trades (equity + options), exited before today (IST).
 
     Backs the Reports tab. Today's closes deliberately stay out -- they live in
-    Order Monitor+ / Options Trading until the day ends. `mode` is strictly
-    "paper" or "live": the two are never blended into one list."""
+    Order Monitor+ / Options Trading until the day ends. `mode` is "paper", "live"
+    or "all" (both, each row tagged `paper` so the UI can badge it)."""
     from datetime import timedelta
     from zoneinfo import ZoneInfo as _ZI
 
-    if mode not in ("paper", "live"):
-        raise HTTPException(status_code=400, detail="mode must be 'paper' or 'live'")
+    if mode not in ("all", "paper", "live"):
+        raise HTTPException(status_code=400, detail="mode must be 'all', 'paper' or 'live'")
     if _db_pool is None:
         return []
-    is_paper = mode == "paper"
     yesterday = datetime.now(_ZI("Asia/Kolkata")).date() - timedelta(days=1)
     try:
         start = date.fromisoformat(date_from) if date_from else yesterday - timedelta(days=90)
@@ -3494,6 +4612,19 @@ async def _closed_history_rows(
         raise HTTPException(status_code=400, detail="dates must be YYYY-MM-DD") from exc
 
     out: list[dict[str, Any]] = []
+    for is_paper in (False, True):
+        if mode == ("paper" if not is_paper else "live"):
+            continue
+        out.extend(await _closed_history_rows_one(is_paper, start, end))
+    out.sort(key=lambda x: x["closedAt"], reverse=True)
+    return out
+
+
+async def _closed_history_rows_one(is_paper: bool, start: date, end: date) -> list[dict[str, Any]]:
+    """One mode's closed equity + options rows for `_closed_history_rows`."""
+    if _db_pool is None:
+        return []
+    out: list[dict[str, Any]] = []
     table = "paper_trades" if is_paper else "trades"
     dup_filter = "AND exit_reason IS DISTINCT FROM 'manual_dup_entry_cleanup'" if is_paper else ""
     try:
@@ -3501,7 +4632,7 @@ async def _closed_history_rows(
             f"""
             SELECT symbol, direction, quantity, partial_qty_booked, fill_price, exit_price, pnl_realized,
                    strategy_name, product, entry_timestamp, exit_timestamp,
-                   charges_taxes, charges_breakdown, broker
+                   charges_taxes, charges_breakdown, broker, exit_reason
               FROM {table}
              WHERE order_state = 'CLOSED' AND exit_timestamp IS NOT NULL
                AND (exit_timestamp AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $1 AND $2
@@ -3542,10 +4673,11 @@ async def _closed_history_rows(
                 "estimated": _c["estimated"],
                 "broker": r["broker"] or "",
                 "strategy": r["strategy_name"] or "",
-                "exitReason": "",
+                "exitReason": r.get("exit_reason") or "",
                 "entryAt": str(r["entry_timestamp"]) if r["entry_timestamp"] else "",
                 "closedAt": str(r["exit_timestamp"]),
                 "legs": [],
+                "paper": is_paper,
             }
         )
     try:
@@ -3567,7 +4699,11 @@ async def _closed_history_rows(
         _log.warning("reports_options_fetch_failed err=%s", str(exc)[:160])
         opt_rows = []
     for r in opt_rows:
-        _legs = [_report_leg(lg) for lg in _flat_option_legs(r["legs"])]
+        # Legs exited one at a time (per-leg stops / time exit) live under legs["closed"];
+        # a fully closed structure often has ALL its legs there, so both lists are needed.
+        _legs = [
+            _report_leg(lg) for lg in _flat_option_legs(r["legs"]) + _closed_option_legs(r["legs"])
+        ]
         _c = options_costs(
             realized_pnl=float(r["realized_pnl"] or 0),
             charges_breakdown=r["charges_breakdown"],
@@ -3593,9 +4729,9 @@ async def _closed_history_rows(
                 "entryAt": str(r["opened_at"]) if r["opened_at"] else "",
                 "closedAt": str(r["closed_at"]),
                 "legs": _legs,
+                "paper": is_paper,
             }
         )
-    out.sort(key=lambda x: x["closedAt"], reverse=True)
     return out
 
 
@@ -3603,7 +4739,7 @@ async def _closed_history_rows(
 async def get_reports_tradebook(
     mode: str = "live", date_from: str | None = None, date_to: str | None = None
 ) -> list[dict[str, Any]]:
-    """Reports > Tradebook / Options: closed trades before today, one mode only."""
+    """Reports > Tradebook / Options: closed trades before today (mode all | paper | live)."""
     return await _closed_history_rows(mode, date_from, date_to)
 
 

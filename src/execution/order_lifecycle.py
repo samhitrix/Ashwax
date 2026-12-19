@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from src.infrastructure.alert_system import AlertManager
 
 from src.brokers.base import Fill, Order, OrderRequest  # noqa: E402
+from src.infrastructure import alert_display  # noqa: E402
 from src.market import sessions as _sessions  # noqa: E402
 from src.notifications import EventKind, notify  # noqa: E402
 from src.notifications.events import segment_for_product  # noqa: E402
@@ -362,7 +363,7 @@ class OrderLifecycleManager:
             record.state.value,
             new_state.value if new_state else None,
         )
-        if new_state is None or new_state == record.state:
+        if new_state is None or new_state == record.state or record.state == OrderState.FILLED:
             return record
 
         allowed = VALID_TRANSITIONS.get(record.state, frozenset())
@@ -390,16 +391,34 @@ class OrderLifecycleManager:
             await self.cancel_protection(agent_trade_id, note="broker rejected the order")
             return record
 
+        if new_state == OrderState.CANCELLED:
+            await self._settle_dead_entry(record, order)
+            return record
+
+        fills: list[Fill] = []
+        if new_state == OrderState.FILLED:
+            try:
+                fills = await self._broker.get_trades(record.broker_order_id)
+            except Exception as exc:  # noqa: BLE001 -- the order's own average is used below
+                _LOG.warning("entry_trades_unread tid=%s err=%s", agent_trade_id, exc)
+            if not fills and not order.average_price:
+                # No price anywhere yet: advancing now would book the entry at zero.
+                _LOG.warning("entry_fill_price_unknown tid=%s -- polled again", agent_trade_id)
+                return record
+
         record.state = new_state
         record.state_history.append((new_state, datetime.now(_IST)))
 
         if new_state == OrderState.FILLED:
-            fills = await self._broker.get_trades(record.broker_order_id)
             record.fills = fills
             total_qty = sum(f.quantity for f in fills)
-            record.filled_quantity = total_qty
             if total_qty > 0:
                 record.fill_price = sum(f.quantity * f.price for f in fills) / total_qty
+            else:
+                total_qty = order.filled_quantity or record.order_request.quantity
+                record.fill_price = float(order.average_price)
+            record.filled_quantity = total_qty
+            if total_qty > 0:
                 self._record_slippage(record)
                 await self._persist_fill(record)
                 _LOG.debug(
@@ -494,7 +513,10 @@ class OrderLifecycleManager:
                 from src.infrastructure.alert_system import AlertTier
 
                 self._alert_manager.raise_alert(
-                    AlertTier.CRITICAL, msg, source=record.agent_trade_id
+                    AlertTier.CRITICAL,
+                    msg,
+                    source=record.agent_trade_id,
+                    display=alert_display.make(alert_display.mode_of(self._is_paper)),
                 )
         else:
             _LOG.info("post_fill_reanchor trade_id=%s %s", record.agent_trade_id, ra.message)
@@ -838,7 +860,12 @@ class OrderLifecycleManager:
         rec = self._get_or_raise(trade_id)
         if rec.state == OrderState.SUBMITTED:
             self.transition(trade_id, OrderState.OPEN)
-        rec = await self.poll(trade_id)
+        try:
+            rec = await self.poll(trade_id)
+        except Exception as exc:  # noqa: BLE001 -- the orders are out: keep watching them
+            _LOG.warning("entry_first_poll_failed tid=%s err=%s", trade_id, exc)
+            self.track_pending_entry(trade_id)
+            return rec
         if defer_protection and rec.state == OrderState.FILLED:
             # poll() already re-anchored sl_price/target_price to the real fill, so the
             # protection goes on at the correct levels first time — no place-then-modify.
@@ -1035,6 +1062,7 @@ class OrderLifecycleManager:
                     AlertTier.CRITICAL,
                     f"deferred_protection_failed {symbol}: position unprotected",
                     source=tid,
+                    display=alert_display.make(alert_display.mode_of(self._is_paper)),
                 )
             return
         await self._persist_protection_ids(record)
@@ -1070,9 +1098,16 @@ class OrderLifecycleManager:
             fields["target_order_id"] = record.target_order_id
         if not fields:
             return
+        # The stops of an intraday entry go on before it fills; writing FILLED here hid a
+        # resting entry from the restart reseed.
+        state = "FILLED"
+        if record.state == OrderState.SUBMITTED:
+            state = "SUBMITTED"
+        elif record.state in (OrderState.OPEN, OrderState.PARTIAL):
+            state = "OPEN"
         try:
             await self._trade_repo.update_state(
-                record.agent_trade_id, "FILLED", is_paper=self._is_paper, **fields
+                record.agent_trade_id, state, is_paper=self._is_paper, **fields
             )
         except Exception as exc:
             _LOG.error(
@@ -1295,35 +1330,91 @@ class OrderLifecycleManager:
 
         await asyncio.sleep(timeout_secs)
         record = self._trades.get(agent_trade_id)
-        if record is None or record.state not in (OrderState.SUBMITTED, OrderState.OPEN):
-            return
-        for order_id, label in (
-            (record.broker_order_id, "entry"),
-            (record.sl_order_id, "sl"),
-            (record.target_order_id, "target"),
+        if record is None or record.state not in (
+            OrderState.SUBMITTED,
+            OrderState.OPEN,
+            OrderState.PARTIAL,
         ):
+            return
+        try:
+            await self._broker.cancel_order(record.broker_order_id)
+        except Exception as exc:
+            _LOG.warning("cancel_entry_timeout_entry_failed tid=%s err=%s", agent_trade_id, exc)
+        # A refused cancel usually means it filled. The stop and target stay until the broker
+        # says the order is dead.
+        try:
+            order = await self._broker.get_order_status(record.broker_order_id)
+        except Exception as exc:
+            _LOG.error("cancel_entry_status_unreadable tid=%s err=%s", agent_trade_id, exc)
+            self.track_pending_entry(agent_trade_id)
+            return
+        if order.status not in ("CANCELLED", "REJECTED"):
+            _LOG.warning(
+                "cancel_entry_timeout_still_live tid=%s status=%s -- legs kept",
+                agent_trade_id,
+                order.status,
+            )
+            self.track_pending_entry(agent_trade_id)
+            return
+        await self._settle_dead_entry(record, order)
+
+    async def _settle_dead_entry(self, record: TradeRecord, order: Order) -> None:
+        """The broker is done with the entry order (cancelled). Nothing filled: remove the stop
+        and target. Part filled: that much is a real position -- resize them to it and track it."""
+        tid = record.agent_trade_id
+        legs = [(record.sl_order_id, "sl"), (record.target_order_id, "target")]
+        filled = order.filled_quantity
+        now = datetime.now(_IST)
+        if filled > 0:
+            for order_id, label in legs:
+                if not order_id or filled >= record.order_request.quantity:
+                    continue
+                try:
+                    await self._broker.modify_order(order_id, {"quantity": filled})
+                except Exception as exc:
+                    _LOG.critical("part_fill_%s_resize_failed tid=%s err=%s", label, tid, exc)
+                    _notify_unprotected(
+                        tid,
+                        record.order_request.symbol,
+                        is_paper=self._is_paper,
+                        product=record.order_request.product,
+                        reason=f"Entry part filled ({filled}); the {label} order could not be "
+                        "resized. Check the broker.",
+                    )
+            record.state = OrderState.FILLED
+            record.state_history.append((OrderState.FILLED, now))
+            record.filled_quantity = filled
+            record.fill_price = float(order.average_price) or record.entry_price
+            record.order_request.quantity = filled
+            if record.monitor_template is not None:
+                record.monitor_template.quantity = filled
+            self.track_pending_entry(tid)  # the monitor loop picks filled entries up from here
+            await self._persist_fill(record)
+            if self._trade_repo is not None:
+                try:
+                    await self._trade_repo.update_state(
+                        tid, "FILLED", is_paper=self._is_paper, quantity=filled
+                    )
+                except Exception as exc:
+                    _LOG.error("part_fill_persist_failed tid=%s err=%s", tid, exc)
+            _LOG.warning("entry_part_filled tid=%s filled=%d", tid, filled)
+            return
+        for order_id, label in legs:
             if not order_id:
                 continue
             try:
                 await self._broker.cancel_order(order_id)
             except Exception as exc:
-                _LOG.warning(
-                    "cancel_entry_timeout_%s_failed tid=%s err=%s", label, agent_trade_id, exc
-                )
-        self._pending_entry_ids.discard(agent_trade_id)
+                _LOG.warning("cancel_entry_timeout_%s_failed tid=%s err=%s", label, tid, exc)
+        self._pending_entry_ids.discard(tid)
         # Persist even if the in-memory transition is refused — an unpersisted terminal
         # state is exactly the orphan this method exists to prevent.
         try:
-            self.transition(agent_trade_id, OrderState.CANCELLED)
+            self.transition(tid, OrderState.CANCELLED)
         except InvalidTransitionError as exc:
-            _LOG.error("cancel_entry_transition_refused tid=%s err=%s", agent_trade_id, exc)
-        await self._persist_terminal(agent_trade_id, "CANCELLED")
-        _LOG.info(
-            "entry_timed_out_cancelled tid=%s sym=%s after=%.0fs",
-            agent_trade_id,
-            record.order_request.symbol,
-            timeout_secs,
-        )
+            _LOG.error("cancel_entry_transition_refused tid=%s err=%s", tid, exc)
+        await self._persist_terminal(tid, "CANCELLED")
+        _LOG.info("entry_cancelled_unfilled tid=%s sym=%s", tid, record.order_request.symbol)
 
     # ── Pending entry re-check ────────────────────────────────────────────────
     # A resting entry order used to be checked for a fill exactly once, in the single
@@ -1403,6 +1494,7 @@ class OrderLifecycleManager:
                             f"Entry order abandoned — broker no longer recognizes it, "
                             f"never filled: {tid} ({record.order_request.symbol})",
                             source=tid,
+                            display=alert_display.make(alert_display.mode_of(self._is_paper)),
                         )
                         self._alert_manager.resolve(_alert.id)
                     continue
@@ -1487,6 +1579,7 @@ class OrderLifecycleManager:
                     AlertTier.CRITICAL,
                     f"repeg_modify_failed {symbol}: {exc}",
                     source=record.agent_trade_id,
+                    display=alert_display.make(alert_display.mode_of(self._is_paper)),
                 )
             return
         record.repeg_count += 1
@@ -1725,9 +1818,17 @@ class OrderMonitor:
         except Exception:  # notify() must never fail the trade path
             pass
 
-    async def book_partial(self, agent_trade_id: str, fraction: float, price: float) -> None:
+    async def book_partial(
+        self, agent_trade_id: str, fraction: float, price: float, profit: bool = True
+    ) -> None:
         """Smart-exit partial book: market-exit `fraction` of the position, keep the
-        rest under monitoring. Shared by paper + live."""
+        rest under monitoring. Shared by paper + live.
+
+        Args:
+            profit: True for the strategy's profit-taking partial. A risk trim (gap
+                risk) passes False so a restart does not treat the profit partial as
+                already taken (profit_partial_done, migration 097).
+        """
         pos = self._positions.get(agent_trade_id)
         if pos is None or pos.quantity <= 0 or pos.exit_order_id or pos.exit_busy:
             return
@@ -1784,10 +1885,15 @@ class OrderMonitor:
                     pos.quantity,
                     exc,
                 )
-        await self._account_slice(pos, qty, price)
+        await self._account_slice(pos, qty, price, profit_partial=profit)
 
-    async def _account_slice(self, pos: MonitoredPosition, qty: int, price: float) -> None:
-        """Book, persist and announce shares already sold (`pos.quantity` already reduced)."""
+    async def _account_slice(
+        self, pos: MonitoredPosition, qty: int, price: float, profit_partial: bool = False
+    ) -> None:
+        """Book, persist and announce shares already sold (`pos.quantity` already reduced).
+
+        profit_partial=True also persists profit_partial_done in the same write.
+        """
         agent_trade_id = pos.agent_trade_id
         # Realized P&L for the slice just sold — book_partial() previously left this
         # completely unrecorded: the position stays open (order_state never becomes
@@ -1827,6 +1933,7 @@ class OrderMonitor:
             partial_qty_booked=pos.partial_qty_booked,
             last_partial_price=Decimal(str(round(price, 4))),
             charges_breakdown=json.dumps(pos.partial_costs),
+            **({"profit_partial_done": True} if profit_partial else {}),
         )
         try:
             notify(
@@ -2218,6 +2325,13 @@ class OrderMonitor:
                 AlertTier.WARNING,
                 f"MIS position {pos.symbol} force-exited at mis_flat_by deadline",
                 source=pos.agent_trade_id,
+                display=alert_display.make(
+                    alert_display.mode_of(self._is_paper),
+                    "INTRADAY",
+                    f"{pos.symbol} closed at the day-end cutoff",
+                    "Intraday positions are always closed before the market closes.",
+                    details={"Quantity": str(pos.quantity)},
+                ),
             )
 
     def _clear_chase(self, pos: MonitoredPosition) -> None:
@@ -2376,6 +2490,7 @@ class OrderMonitor:
                 AlertTier.ALERT,
                 f"Target limit missed for {pos.symbol} — market exit placed",
                 source=pos.agent_trade_id,
+                display=alert_display.make(alert_display.mode_of(self._is_paper)),
             )
 
     async def _exec_sl_gap_breach(self, pos: MonitoredPosition) -> None:
@@ -2432,6 +2547,7 @@ class OrderMonitor:
                 AlertTier.EMERGENCY,
                 f"SL GAP BREACH: emergency market exit for {pos.symbol}",
                 source=pos.agent_trade_id,
+                display=alert_display.make(alert_display.mode_of(self._is_paper)),
             )
 
     # ── Live exit truth ─────────────────────────────────────────────
@@ -2954,6 +3070,7 @@ class OrderMonitor:
                     AlertTier.CRITICAL,
                     f"GTT re-arm failed for {pos.symbol}: {exc}",
                     source=pos.agent_trade_id,
+                    display=alert_display.make(alert_display.mode_of(self._is_paper)),
                 )
             return
         pos.gtt_sl_id = gtt_id

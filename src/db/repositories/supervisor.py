@@ -109,7 +109,13 @@ class SupervisorRepository:
         message: str,
         remediation_hint: str = "",
     ) -> int:
-        """Open a new incident. Raises UniqueViolationError if one is already OPEN."""
+        """Open an incident, or refresh the OPEN one for dedup_key.
+
+        Idempotent: when an OPEN row already exists for ``dedup_key`` its
+        ``message``, ``severity``, ``remediation_hint`` and ``updated_at`` are updated and that row's id is returned.
+        Never raises UniqueViolationError (conflict target is the partial unique
+        index ``uq_incidents_dedup_open``).
+        """
         async with self._pool.acquire() as conn:
             return int(
                 await conn.fetchval(
@@ -117,6 +123,11 @@ class SupervisorRepository:
                     INSERT INTO runtime_incidents
                         (dedup_key, invariant_id, severity, message, remediation_hint)
                     VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (dedup_key) WHERE lifecycle = 'OPEN'
+                    DO UPDATE SET message = EXCLUDED.message,
+                                  severity = EXCLUDED.severity,
+                                  remediation_hint = EXCLUDED.remediation_hint,
+                                  updated_at = NOW()
                     RETURNING id
                     """,
                     dedup_key,

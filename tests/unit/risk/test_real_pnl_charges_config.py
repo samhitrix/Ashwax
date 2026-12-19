@@ -84,6 +84,22 @@ def test_options_sell_leg_charges_hand_computed() -> None:
     assert c.gst == pytest.approx(4.08)
 
 
+def test_options_bse_contract_uses_bse_exchange_rate() -> None:
+    nse = real_pnl.options_leg_charges("SELL", 100.0, 75, "kite")
+    bse = real_pnl.options_leg_charges("SELL", 100.0, 75, "kite", exchange="BSE")
+    assert bse.exchange_charge == pytest.approx(7500 * 0.000325, abs=1e-4)
+    assert bse.stt == nse.stt and bse.brokerage == nse.brokerage
+    assert bse.gst == pytest.approx((20.0 + 7500 * 0.000325 + 7500 / 1e7 * 10) * 0.18, abs=0.01)
+
+
+def test_options_bse_rate_missing_from_broker_block_uses_default(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    p = tmp_path / "charges.json"
+    p.write_text(json.dumps({"brokers": {"kite": {"options": {"exchange_pct": 0.0004}}}}))
+    out = real_pnl._load_charges(p, "kite", "options")
+    assert out["exchange_pct"] == 0.0004
+    assert out["exchange_pct_bse"] == real_pnl._OPTIONS_DEFAULTS["exchange_pct_bse"]
+
+
 def test_options_buy_leg_has_stamp_no_stt() -> None:
     c = real_pnl.options_leg_charges("BUY", 100.0, 75, "kite")
     assert c.stt == 0.0

@@ -95,15 +95,37 @@ class OptionsRules:
     max_open_strategies: int
     max_open_strategies_per_index: int
     max_open_same_direction_spreads: int
+    # Optional per-strategy daily-loss caps (registry name -> %), replacing
+    # max_loss_per_day_per_strategy for that strategy only. Same invariants as the default.
+    max_loss_per_day_per_strategy_overrides_pct: tuple[tuple[str, float], ...] = ()
+    # Optional per-strategy structure-loss caps (registry name -> %), replacing
+    # max_structure_loss_per_strategy for that strategy only (sizing and CRM G8). Each must stay
+    # <= max_share_of_shared_risk, so the segment ceiling still holds it.
+    max_structure_loss_per_strategy_overrides_pct: tuple[tuple[str, float], ...] = ()
 
     def max_structure_loss_per_strategy_rupees(self, equity: float) -> float:
         return equity * self.max_structure_loss_per_strategy_pct / 100.0
+
+    def structure_loss_pct_for(self, name: str) -> float:
+        """Structure-loss cap in % of equity for registry strategy ``name``: its override if
+        configured, else max_structure_loss_per_strategy."""
+        return dict(self.max_structure_loss_per_strategy_overrides_pct).get(
+            name, self.max_structure_loss_per_strategy_pct
+        )
 
     def max_loss_per_day_per_strategy_rupees(self, equity: float) -> float:
         return equity * self.max_loss_per_day_per_strategy_pct / 100.0
 
     def max_loss_per_day_all_strategies_rupees(self, equity: float) -> float:
         return equity * self.max_loss_per_day_all_strategies_pct / 100.0
+
+    def max_loss_per_day_for(self, name: str, equity: float) -> float:
+        """Daily-loss cap in rupees for registry strategy ``name``: its override if configured,
+        else max_loss_per_day_per_strategy."""
+        pct = dict(self.max_loss_per_day_per_strategy_overrides_pct).get(
+            name, self.max_loss_per_day_per_strategy_pct
+        )
+        return equity * pct / 100.0
 
     def max_share_of_shared_risk_rupees(self, equity: float) -> float:
         return equity * self.max_share_of_shared_risk_pct / 100.0
@@ -117,12 +139,23 @@ class SwingRules:
     max_new_trades_per_day: int
     max_new_trades_per_day_per_strategy: int
     cash_buffer_pct: float
+    # (strategy, notional_per_trade %, max_loss_per_trade %, max_open_trades) -- PAPER-only
+    # own books (swing.paper_own_book_strategies). Empty = none.
+    paper_own_book_pct: tuple[tuple[str, float, float, int], ...] = ()
 
     def max_loss_per_trade_rupees(self, equity: float) -> float:
         return equity * self.max_loss_per_trade_pct / 100.0
 
     def max_share_of_shared_risk_rupees(self, equity: float) -> float:
         return equity * self.max_share_of_shared_risk_pct / 100.0
+
+    def paper_own_book(self, name: str, equity: float) -> tuple[float, float, int] | None:
+        """(notional_per_trade rupees, max_loss_per_trade rupees, max_open_trades) for a
+        paper own-book swing strategy, else None."""
+        for n, notional_pct, loss_pct, max_open in self.paper_own_book_pct:
+            if n == name:
+                return equity * notional_pct / 100.0, equity * loss_pct / 100.0, max_open
+        return None
 
 
 @dataclass(frozen=True)
@@ -134,6 +167,9 @@ class IntradayRules:
     max_open_trades: int
     max_new_trades_per_day: int
     max_new_trades_per_day_per_strategy: int
+    # (strategy, notional_per_trade %, max_loss_per_trade %) -- PAPER-only own books
+    # (intraday.paper_own_book_strategies). Empty = none.
+    paper_own_book_pct: tuple[tuple[str, float, float], ...] = ()
 
     def max_loss_per_trade_rupees(self, equity: float) -> float:
         return equity * self.max_loss_per_trade_pct / 100.0
@@ -143,6 +179,14 @@ class IntradayRules:
 
     def max_loss_per_day_rupees(self, equity: float) -> float:
         return equity * self.max_loss_per_day_pct / 100.0
+
+    def paper_own_book(self, name: str, equity: float) -> tuple[float, float] | None:
+        """(notional_per_trade, max_loss_per_trade) in rupees for a paper own-book
+        strategy, else None."""
+        for n, notional_pct, loss_pct in self.paper_own_book_pct:
+            if n == name:
+                return equity * notional_pct / 100.0, equity * loss_pct / 100.0
+        return None
 
 
 @dataclass(frozen=True)
@@ -222,6 +266,23 @@ def _load_options(raw: dict[str, Any]) -> OptionsRules:
         max_open_strategies=_int(raw, "max_open_strategies", path),
         max_open_strategies_per_index=_int(raw, "max_open_strategies_per_index", path),
         max_open_same_direction_spreads=_int(raw, "max_open_same_direction_spreads", path),
+        max_loss_per_day_per_strategy_overrides_pct=_overrides(raw, path),
+        max_structure_loss_per_strategy_overrides_pct=_overrides(
+            raw, path, key="max_structure_loss_per_strategy_overrides"
+        ),
+    )
+
+
+def _overrides(
+    raw: dict[str, Any], path: str, key: str = "max_loss_per_day_per_strategy_overrides"
+) -> tuple[tuple[str, float], ...]:
+    block = raw.get(key) or {}
+    if not isinstance(block, dict):
+        raise CapitalConfigError(f'{path}.{key}: must be an object {{strategy: "N%"}}')
+    return tuple(
+        (str(name), parse_pct(val, f"{path}.{key}.{name}"))
+        for name, val in block.items()
+        if not str(name).startswith("_")
     )
 
 
@@ -240,7 +301,24 @@ def _load_swing(raw: dict[str, Any]) -> SwingRules:
         max_new_trades_per_day=_int(raw, "max_new_trades_per_day", path),
         max_new_trades_per_day_per_strategy=_int(raw, "max_new_trades_per_day_per_strategy", path),
         cash_buffer_pct=_pct(raw, "keep_unused_cash_buffer", path),
+        paper_own_book_pct=tuple(
+            (
+                n,
+                notional,
+                loss,
+                _int(cfg, "max_open_trades", f"{path}.paper_own_book_strategies.{n}"),
+            )
+            for (n, notional, loss), cfg in zip(
+                _own_books(raw, path), _own_book_cfgs(raw), strict=True
+            )
+        ),
     )
+
+
+def _own_book_cfgs(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """The raw per-strategy blocks of paper_own_book_strategies, in _own_books order."""
+    block = raw.get("paper_own_book_strategies") or {}
+    return [cfg for name, cfg in block.items() if not str(name).startswith("_")]
 
 
 def _load_intraday(raw: dict[str, Any]) -> IntradayRules:
@@ -253,7 +331,26 @@ def _load_intraday(raw: dict[str, Any]) -> IntradayRules:
         max_open_trades=_int(raw, "max_open_trades", path),
         max_new_trades_per_day=_int(raw, "max_new_trades_per_day", path),
         max_new_trades_per_day_per_strategy=_int(raw, "max_new_trades_per_day_per_strategy", path),
+        paper_own_book_pct=_own_books(raw, path),
     )
+
+
+def _own_books(raw: dict[str, Any], path: str) -> tuple[tuple[str, float, float], ...]:
+    key = "paper_own_book_strategies"
+    block = raw.get(key) or {}
+    if not isinstance(block, dict):
+        raise CapitalConfigError(f"{path}.{key}: must be an object {{strategy: {{...}}}}")
+    out = []
+    for name, cfg in block.items():
+        if str(name).startswith("_"):
+            continue
+        p = f"{path}.{key}.{name}"
+        if not isinstance(cfg, dict):
+            raise CapitalConfigError(f"{p}: must be an object")
+        out.append(
+            (str(name), _pct(cfg, "notional_per_trade", p), _pct(cfg, "max_loss_per_trade", p))
+        )
+    return tuple(out)
 
 
 def _check_invariants(b: RiskBudget) -> None:
@@ -276,6 +373,19 @@ def _check_invariants(b: RiskBudget) -> None:
             "max_loss_per_day_all_options_strategies "
             f"({o.max_loss_per_day_per_strategy_pct}% > {o.max_loss_per_day_all_strategies_pct}%)"
         )
+    for name, pct in o.max_loss_per_day_per_strategy_overrides_pct:
+        if pct >= o.structure_loss_pct_for(name) or pct > o.max_loss_per_day_all_strategies_pct:
+            raise CapitalConfigError(
+                f"options.max_loss_per_day_per_strategy_overrides.{name}={pct}% must be LESS than "
+                f"its structure-loss cap ({o.structure_loss_pct_for(name)}%) and "
+                f"<= max_loss_per_day_all_options_strategies ({o.max_loss_per_day_all_strategies_pct}%)"
+            )
+    for name, pct in o.max_structure_loss_per_strategy_overrides_pct:
+        if pct <= 0 or pct > o.max_share_of_shared_risk_pct:
+            raise CapitalConfigError(
+                f"options.max_structure_loss_per_strategy_overrides.{name}={pct}% must be > 0 and "
+                f"<= max_share_of_shared_risk ({o.max_share_of_shared_risk_pct}%)"
+            )
     if o.max_loss_per_day_all_strategies_pct > o.max_share_of_shared_risk_pct:
         raise CapitalConfigError(
             "options.max_loss_per_day_all_options_strategies must be <= "
@@ -288,6 +398,39 @@ def _check_invariants(b: RiskBudget) -> None:
             f"trade can never spend more than half the day's budget "
             f"({i.max_loss_per_trade_pct}% > {i.max_loss_per_day_pct / 2}%)"
         )
+    for name, notional_pct, loss_pct in i.paper_own_book_pct:
+        # Own-book positions sit outside intraday's shared pool, so the book's worst case
+        # (every allowed trade stopped out) must still fit the account-wide ceiling.
+        worst = loss_pct * i.max_new_trades_per_day_per_strategy
+        if (
+            notional_pct <= 0
+            or loss_pct <= 0
+            or worst > a.max_loss_if_everything_open_hits_stop_pct
+        ):
+            raise CapitalConfigError(
+                f"intraday.paper_own_book_strategies.{name}: notional and max_loss_per_trade "
+                f"must be > 0 and max_loss_per_trade x max_new_trades_per_day_per_strategy "
+                f"({worst}%) <= account.max_loss_if_everything_open_hits_stop "
+                f"({a.max_loss_if_everything_open_hits_stop_pct}%)"
+            )
+    for name, notional_pct, loss_pct, max_open in s.paper_own_book_pct:
+        # Same rule for the swing own book: every slot stopped at once must fit the
+        # account-wide ceiling.
+        worst = loss_pct * max_open
+        if (
+            notional_pct <= 0
+            or loss_pct <= 0
+            or max_open <= 0
+            or worst > a.max_loss_if_everything_open_hits_stop_pct + 1e-9
+            or name in {n for n, _, _ in i.paper_own_book_pct}
+        ):
+            raise CapitalConfigError(
+                f"swing.paper_own_book_strategies.{name}: notional, max_loss_per_trade and "
+                f"max_open_trades must be > 0, the name must not also be an intraday own book, "
+                f"and max_loss_per_trade x max_open_trades ({worst}%) <= "
+                f"account.max_loss_if_everything_open_hits_stop "
+                f"({a.max_loss_if_everything_open_hits_stop_pct}%)"
+            )
     for name, per_trade_pct, ceiling_pct in (
         ("options", o.max_structure_loss_per_strategy_pct, o.max_share_of_shared_risk_pct),
         ("swing", s.max_loss_per_trade_pct, s.max_share_of_shared_risk_pct),

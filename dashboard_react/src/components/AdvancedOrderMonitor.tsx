@@ -16,9 +16,14 @@ import { useAdvancedStore } from '../store/advancedStore';
 import { useModeFilterStore } from '../store/modeFilterStore';
 import { ModeToggle } from './ModeToggle';
 import { cn } from '../utils/cn';
+import { pnlClass } from './options/format';
 import { format, formatDistanceToNow } from 'date-fns';
 
 const sym = (s: string) => s.split(':').pop();
+/** Signed rupees, 2 dp: "+₹12.50" / "−₹12.50". */
+const signed = (n: number) => `${n >= 0 ? '+' : '−'}₹${Math.abs(n).toFixed(2)}`;
+const dateTime = (iso: string) =>
+  iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '-';
 
 export function AdvancedOrderMonitor() {
   const {
@@ -53,11 +58,19 @@ export function AdvancedOrderMonitor() {
   const visiblePartialFills = wantPaper ? [] : partialFills;
 
   const openPnl = openPositions.reduce((s, p) => s + p.pnl, 0);
-  const closedPnl = closedPositions.reduce((s, p) => s + p.pnl, 0);
+  // Closed tab shows trade P&L before charges (charges live in Reports); pnl is net, so add them back.
+  // Trades with no recorded charges fall back to net.
+  const grossPnl = (p: { pnl: number; charges: number | null }) => p.pnl + (p.charges ?? 0);
+  const closedPnl = closedPositions.reduce((s, p) => s + grossPnl(p), 0);
   const combinedPnl = openPnl + closedPnl;
   const swingPnl = swingPositions.reduce((s, p) => s + (p.pnl ?? 0), 0);
+  // Row pnl = booked (partials, net of charges) + unbooked (remaining qty at LTP), so
+  // unbooked is the difference and the three header figures always reconcile.
   const swingBookedPnl = swingPositions.reduce((s, p) => s + (p.partialPnlBooked ?? 0), 0);
-  const closedWins = closedPositions.filter((p) => p.pnl > 0).length;
+  const swingUnbookedPnl = swingPnl - swingBookedPnl;
+  // CNC delivery is fully cash-funded, so capital tied up = open qty × entry (no leverage).
+  const swingDeployed = swingPositions.reduce((s, p) => s + p.quantity * p.entryPrice, 0);
+  const closedWins = closedPositions.filter((p) => grossPnl(p) > 0).length;
   const closedWinRate = closedPositions.length
     ? Math.round((closedWins / closedPositions.length) * 100)
     : 0;
@@ -387,13 +400,14 @@ export function AdvancedOrderMonitor() {
                   <tr className="bg-[#0d1117] text-xs font-bold text-gray-300">
                     <th className="text-left p-3">Symbol</th>
                     <th className="text-left p-3">Direction</th>
+                    <th className="text-left p-3">Strategy</th>
+                    <th className="text-left p-3">Entry Time</th>
+                    <th className="text-left p-3">Exit Time</th>
+                    <th className="text-left p-3">Exit Reason</th>
                     <th className="text-right p-3">Qty</th>
                     <th className="text-right p-3">Entry</th>
                     <th className="text-right p-3">Exit</th>
                     <th className="text-right p-3">P&amp;L</th>
-                    <th className="text-left p-3">Strategy</th>
-                    <th className="text-left p-3">Entry Time</th>
-                    <th className="text-left p-3">Exit Time</th>
                   </tr>
                 </thead>
                 <tbody className="font-semibold">
@@ -415,21 +429,29 @@ export function AdvancedOrderMonitor() {
                           {p.direction}
                         </span>
                       </td>
+                      <td className="p-3 text-sm text-gray-200">{p.strategy || '-'}</td>
+                      <td className="p-3 text-sm text-gray-200">{dateTime(p.entryAt)}</td>
+                      <td className="p-3 text-sm text-gray-200">{dateTime(p.closedAt)}</td>
+                      <td className="p-3 text-sm text-gray-200 max-w-[16rem] truncate" title={p.exitReason || undefined}>
+                        {p.exitReason || '—'}
+                      </td>
                       <td className="p-3 text-right font-mono">{p.quantity}</td>
                       <td className="p-3 text-right font-mono">₹{p.entryPrice.toFixed(2)}</td>
-                      <td className="p-3 text-right font-mono">₹{p.exitPrice.toFixed(2)}</td>
-                      <td className={cn(
-                        'p-3 text-right font-mono',
-                        p.pnl >= 0 ? 'text-green-400' : 'text-red-400'
-                      )}>
-                        {p.pnl >= 0 ? '+' : ''}₹{p.pnl.toFixed(2)}
+                      <td
+                        className="p-3 text-right font-mono"
+                        title={p.exits.length > 1
+                          ? `Average of all exits: ${p.exits.map((e) => `${e.qty} @ ₹${e.price.toFixed(2)}`).join(' · ')}`
+                          : undefined}
+                      >
+                        ₹{p.avgExitPrice.toFixed(2)}
                       </td>
-                      <td className="p-3 text-sm text-gray-200">{p.strategy || '-'}</td>
-                      <td className="p-3 text-sm text-gray-200">
-                        {p.entryAt ? new Date(p.entryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-'}
-                      </td>
-                      <td className="p-3 text-sm text-gray-200">
-                        {p.closedAt ? new Date(p.closedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '-'}
+                      <td
+                        className={cn('p-3 text-right font-mono', pnlClass(grossPnl(p)))}
+                        title={p.charges != null
+                          ? `Whole trade before charges (all exits). After charges ₹${p.charges.toFixed(2)}: ${signed(p.pnl)}`
+                          : 'Whole trade (all exits)'}
+                      >
+                        {signed(grossPnl(p))}
                       </td>
                     </tr>
                   ))}
@@ -456,23 +478,34 @@ export function AdvancedOrderMonitor() {
             </div>
             <div className="flex items-center gap-6">
               <div className="text-right">
-                <div className="text-xs text-gray-500 uppercase tracking-wide">Booked P&amp;L</div>
-                <div className={cn(
-                  'text-lg font-mono font-semibold',
-                  swingBookedPnl >= 0 ? 'text-green-400' : 'text-red-400'
-                )}>
-                  {swingBookedPnl >= 0 ? '+' : ''}₹{swingBookedPnl.toFixed(2)}
+                <div className="text-xs text-gray-500 uppercase tracking-wide">Capital Deployed</div>
+                <div className="text-lg font-mono font-semibold text-gray-200">
+                  ₹{swingDeployed.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                 </div>
               </div>
               <div className="text-right">
-                <div className="text-xs text-gray-500 uppercase tracking-wide">Total P&amp;L</div>
-                <div className={cn(
-                  'text-lg font-mono font-semibold',
-                  swingPnl >= 0 ? 'text-green-400' : 'text-red-400'
-                )}>
-                  {swingPnl >= 0 ? '+' : ''}₹{swingPnl.toFixed(2)}
+                <div className="text-xs text-gray-500 uppercase tracking-wide">Booked</div>
+                <div
+                  className={cn('text-lg font-mono font-semibold', pnlClass(swingBookedPnl))}
+                  title="Already realised by partial exits, net of charges"
+                >
+                  {signed(swingBookedPnl)}
                 </div>
               </div>
+              <div className="text-right">
+                <div className="text-xs text-gray-500 uppercase tracking-wide">Unbooked</div>
+                <div
+                  className={cn('text-lg font-mono font-semibold', pnlClass(swingUnbookedPnl))}
+                  title="Remaining shares marked at LTP, before exit charges"
+                >
+                  {signed(swingUnbookedPnl)}
+                </div>
+              </div>
+              <div className="text-right" title="Total = Booked + Unbooked">
+                <div className="text-xs text-gray-500 uppercase tracking-wide">Total</div>
+                <div className={cn('text-lg font-mono font-semibold', pnlClass(swingPnl))}>
+                  {signed(swingPnl)}
+                </div>              </div>
             </div>
           </div>
           <div className="overflow-x-auto">
@@ -484,6 +517,7 @@ export function AdvancedOrderMonitor() {
                   <th className="text-left p-3">Dir</th>
                   <th className="text-left p-3">Strategy</th>
                   <th className="text-right p-3">Qty</th>
+                  <th className="text-right p-3">Deployed</th>
                   <th className="text-right p-3">Entry</th>
                   <th className="text-right p-3">StopLoss</th>
                   <th className="text-right p-3">Target</th>
@@ -514,7 +548,17 @@ export function AdvancedOrderMonitor() {
                       </span>
                     </td>
                     <td className="p-3 text-sm text-gray-200">{p.strategyName || '-'}</td>
-                    <td className="p-3 text-right font-mono">{p.quantity}</td>
+                    <td className="p-3 text-right font-mono">
+                      {p.quantity}
+                      {p.partialQtyBooked > 0 && (
+                        <span className="block text-xs text-gray-500" title={`${p.partialQtyBooked} sold in partial exits`}>
+                          of {p.quantity + p.partialQtyBooked}
+                        </span>
+                      )}
+                    </td>
+                    <td className="p-3 text-right font-mono text-gray-200">
+                      ₹{(p.quantity * p.entryPrice).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                    </td>
                     <td className="p-3 text-right font-mono">₹{p.entryPrice.toFixed(2)}</td>
                     <td className="p-3 text-right font-mono text-red-400">
                       {p.stopLoss != null ? `₹${p.stopLoss.toFixed(2)}` : '-'}
@@ -528,6 +572,40 @@ export function AdvancedOrderMonitor() {
                         );
                       })()}
                     </td>
+                    {p.exitPlan ? (
+                      // Trail-only strategy: the stored target is a spec placeholder
+                      // that never fires; show the real exit instead of a fake price.
+                      (() => {
+                        const short = p.direction === 'SHORT';
+                        const locked = p.stopLoss != null
+                          ? (short ? p.entryPrice - p.stopLoss : p.stopLoss - p.entryPrice) * p.quantity
+                          : null;
+                        const riskFree = p.stopLoss != null && (short ? p.stopLoss <= p.entryPrice : p.stopLoss >= p.entryPrice);
+                        const lockedTxt = locked == null ? '' : `${locked >= 0 ? '+' : '−'}₹${Math.abs(locked).toFixed(0)}`;
+                        const beTxt = riskFree
+                          ? 'Stop already at/above entry (risk-free)'
+                          : p.breakevenClose != null
+                            ? `Close ${short ? 'below' : 'above'} ₹${p.breakevenClose.toFixed(2)} moves stop to breakeven`
+                            : 'Breakeven close unavailable (no ATR data)';
+                        const tip = [
+                          `Exit: ${p.exitPlan}`,
+                          locked == null ? null : `Locked-in P&L if stop hits: ${lockedTxt}`,
+                          beTxt,
+                        ].filter(Boolean).join('\n');
+                        return (
+                          <td className="p-3 text-right text-gray-300" title={tip}>
+                            Trail
+                            {locked != null ? (
+                              <span className={cn('block text-xs font-mono', locked >= 0 ? 'text-green-400' : 'text-red-400')}>
+                                at SL {lockedTxt}
+                              </span>
+                            ) : (
+                              <span className="block text-xs text-gray-500">no target</span>
+                            )}
+                          </td>
+                        );
+                      })()
+                    ) : (
                     <td className="p-3 text-right font-mono text-green-400">
                       {p.target != null ? `₹${p.target.toFixed(2)}` : '-'}
                       {p.target != null && p.entryPrice > 0 && (() => {
@@ -540,8 +618,19 @@ export function AdvancedOrderMonitor() {
                         );
                       })()}
                     </td>
+                    )}
                     {(() => {
                       const current = p.exitPrice ?? p.ltp;
+                      if (p.exitPlan) {
+                        // Trail-only: "To Target" becomes the close that makes the trade risk-free.
+                        const riskFree = p.stopLoss != null && (p.direction === 'SHORT' ? p.stopLoss <= p.entryPrice : p.stopLoss >= p.entryPrice);
+                        return (
+                          <td className="p-3 text-right font-mono text-xs text-gray-400" title="Daily close that lifts the trailing stop to entry">
+                            {riskFree ? <span className="text-green-400">risk-free</span>
+                              : p.breakevenClose != null ? <>BE ≥ ₹{p.breakevenClose.toFixed(2)}</> : '—'}
+                          </td>
+                        );
+                      }
                       if (current == null || p.target == null || !p.entryPrice) {
                         return <td className="p-3 text-right font-mono text-gray-600">—</td>;
                       }
@@ -587,14 +676,25 @@ export function AdvancedOrderMonitor() {
                     )}>
                       {p.ltp != null ? `₹${p.ltp.toFixed(2)}` : '—'}
                     </td>
-                    <td className={cn(
-                      'p-3 text-right font-mono',
-                      p.pnl == null ? 'text-gray-600' : p.pnl >= 0 ? 'text-green-400' : 'text-red-400'
-                    )}>
-                      {p.pnl != null ? `${p.pnl >= 0 ? '+' : ''}₹${p.pnl.toFixed(2)}` : '—'}
+                    <td
+                      className={cn('p-3 text-right font-mono', p.pnl == null ? 'text-gray-600' : pnlClass(p.pnl))}
+                      title={p.partialPnlBooked !== 0
+                        ? `Total = Booked (net of charges, ${p.partialQtyBooked} sh sold in partials) + Unbooked (${p.quantity} sh still held, at LTP, before exit charges)`
+                        : undefined}
+                    >
+                      {p.pnl != null ? signed(p.pnl) : '—'}
                       {p.partialPnlBooked !== 0 && (
-                        <span className="block text-xs text-green-400" title="Already booked via partial exit">
-                          ₹{p.partialPnlBooked.toFixed(2)} booked
+                        <span className="block text-xs font-normal">
+                          <span className="text-gray-500">Booked </span>
+                          <span className={pnlClass(p.partialPnlBooked)}>{signed(p.partialPnlBooked)}</span>
+                          {p.pnl != null && p.ltp != null && (
+                            <>
+                              <span className="text-gray-500"> · Unbooked </span>
+                              <span className={pnlClass(p.pnl - p.partialPnlBooked)}>
+                                {signed(p.pnl - p.partialPnlBooked)}
+                              </span>
+                            </>
+                          )}
                         </span>
                       )}
                     </td>

@@ -262,7 +262,9 @@ async def test_close_trade_from_filled() -> None:
     broker.get_order_status = AsyncMock(return_value=_make_broker_order("OPEN"))
     await mgr.poll("AT001")
 
-    broker.get_order_status = AsyncMock(return_value=_make_broker_order("FILLED"))
+    filled = _make_broker_order("FILLED")
+    filled.average_price, filled.filled_quantity = 100.0, 10
+    broker.get_order_status = AsyncMock(return_value=filled)
     broker.get_trades = AsyncMock(return_value=[])
     await mgr.poll("AT001")
 
@@ -837,6 +839,7 @@ async def test_book_partial_persists_reduced_quantity_to_db() -> None:
     args, kwargs = trade_repo.update_state.call_args
     assert args[0] == "TRD001"
     assert kwargs["quantity"] == 5
+    assert kwargs["profit_partial_done"] is True  # default = profit partial
 
 
 @pytest.mark.asyncio  # type: ignore[misc]
@@ -1417,7 +1420,13 @@ async def test_paper_gap_breach_exit_bounded_at_sl_allowance() -> None:
 def _make_pending_broker() -> tuple[OrderLifecycleManager, MagicMock]:
     """_make_mgr() plus a cancel_order stub — the cancel path needs one."""
     mgr, broker = _make_mgr()
-    broker.cancel_order = AsyncMock(return_value=True)
+
+    async def _cancel(order_id: str) -> bool:
+        # A broker reports the order CANCELLED once it accepts the cancel.
+        broker.get_order_status.return_value = _make_broker_order("CANCELLED")
+        return True
+
+    broker.cancel_order = AsyncMock(side_effect=_cancel)
     return mgr, broker
 
 

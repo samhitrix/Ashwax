@@ -46,7 +46,25 @@ ORDER_ENDPOINTS: frozenset[str] = frozenset(
     }
 )
 
-_OK_STATS: frozenset[str] = frozenset({"Ok", "Oi created", "OI created", "OI replaced"})
+# Account books: an empty one is answered as an error ("no data"); the adapter reads it as
+# empty (adapter._is_no_data), so the client must not log it as a failed call.
+BOOK_ENDPOINTS: frozenset[str] = frozenset(
+    {"PositionBook", "GetPendingGTTOrder", "OrderBook", "TradeBook", "Holdings"}
+)
+
+# The resting-trigger calls answer with their own words (spelt as the docs show them).
+_OK_STATS: frozenset[str] = frozenset(
+    {
+        "Ok",
+        "Oi created",
+        "OI created",
+        "OI replaced",
+        "Oi Replaced",
+        "Oi Replacedt",
+        "Oi delete success",
+        "OI deleted",
+    }
+)
 _SESSION_MARKERS = ("Session Expired", "Invalid Session Key")
 # A Not_Ok whose emsg starts with this (findings A7: `"Server Timeout :  "`) says the
 # OMS did not answer in time - on an order endpoint the order may still exist.
@@ -211,7 +229,8 @@ class FlattradeClient:
         try:
             out = self._unwrap(endpoint, result)
         except FlattradeError as exc:
-            _log.warning(
+            empty_book = endpoint in BOOK_ENDPOINTS and "no data" in str(exc).lower()
+            (_log.debug if empty_book else _log.warning)(
                 "flattrade_call_failed endpoint=%s bucket=%s ms=%.0f error=%s",
                 endpoint,
                 category,

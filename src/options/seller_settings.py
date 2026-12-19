@@ -269,10 +269,29 @@ def _live_block(name: str, settings: dict[str, Any] | None) -> dict[str, Any]:
         return dict(load_settings().get(name, {}))
     hit = _short_premium_cache.get(name)
     if hit is None or hit[0] != mtime:
-        raw = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
-        hit = (mtime, dict(raw.get("options_trading", {}).get(name, {})))
+        try:
+            raw = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
+            hit = (mtime, dict(raw.get("options_trading", {}).get(name, {})))
+        except (OSError, ValueError) as exc:
+            if hit is None:
+                raise
+            # Open positions are managed from these blocks every tick: a bad save must not
+            # stop their stops and time exits.
+            _alert_bad_settings(exc)
+            return dict(hit[1])
         _short_premium_cache[name] = hit
     return dict(hit[1])
+
+
+def _alert_bad_settings(exc: Exception) -> None:
+    from src.infrastructure import operator_alerts  # noqa: PLC0415
+
+    operator_alerts.raise_alert(
+        f"options_settings.json cannot be read ({exc}). The last good options settings stay in "
+        "use until the file is fixed.",
+        source="options_settings_unreadable",
+        tier="CRITICAL",
+    )
 
 
 def short_premium(settings: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -285,6 +304,36 @@ def short_premium2(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """``options_intraday_short_premium2`` block (hypothesis P, SENSEX straddle). Same contract as
     ``short_premium``: empty = not configured = disabled, live-reloaded."""
     return _live_block("options_intraday_short_premium2", settings)
+
+
+def instance_block(name: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``options_trading.<name>`` block of a further short-premium-engine instance (e.g.
+    options_intraday_nifty_straddle). Same contract as ``short_premium``: empty = disabled, live-reloaded."""
+    return _live_block(name, settings)
+
+
+def weekly_iron_condor(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``options_trading.nifty_weekly_iron_condor`` block (hypothesis AA, positional weekly condor). Empty =
+    not configured = disabled; live-reloaded like ``short_premium``."""
+    return _live_block("nifty_weekly_iron_condor", settings)
+
+
+def options_daily_book_profit_exit(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``options_trading.options_daily_book_profit_exit`` block (src/options/options_daily_book_exit.py).
+    Empty = not configured = disabled; live-reloaded like ``short_premium``."""
+    return _live_block("options_daily_book_profit_exit", settings)
+
+
+def giveback_shadow_multiday(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``options_trading.giveback_shadow_multiday`` block (src/options/giveback_shadow.py, log only).
+    Empty = not configured = disabled; live-reloaded like ``short_premium``."""
+    return _live_block("giveback_shadow_multiday", settings)
+
+
+def desk_book_levels(settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``options_trading.desk_book_levels`` block (src/options/desk_book_levels.py, record only).
+    Empty = not configured = disabled; live-reloaded like ``short_premium``."""
+    return _live_block("desk_book_levels", settings)
 
 
 def reload() -> None:

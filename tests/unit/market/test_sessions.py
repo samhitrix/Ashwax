@@ -46,6 +46,16 @@ def test_amo_open_is_1600() -> None:
     assert sessions.amo_open() == time(16, 0)
 
 
+def test_fo_trades_to_1545_but_an_expiring_contract_stops_at_1530() -> None:
+    """Exchange change effective earlier (closing auction session)."""
+    assert sessions.regular_close("nse_fo") == time(15, 45)
+    assert sessions.expiring_contract_close("nse_fo") == time(15, 30)
+
+
+def test_market_without_an_expiry_cutoff_falls_back_to_its_regular_close() -> None:
+    assert sessions.expiring_contract_close("nse_equity") == sessions.regular_close("nse_equity")
+
+
 def test_derived_windows_follow_amo(tmp_path: Path) -> None:
     wins = sessions.entry_windows()
     assert wins[0] == (time(0, 0), sessions.amo_close(), "SWING", 0.0)

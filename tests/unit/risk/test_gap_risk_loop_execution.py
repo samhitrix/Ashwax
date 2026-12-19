@@ -30,13 +30,17 @@ class _FakeOrderMonitor:
     def __init__(self, positions: list[SimpleNamespace]) -> None:
         self._positions = positions
         self.book_partial_calls: list[tuple[str, float, float]] = []
+        self.book_partial_profit: list[bool] = []
         self.force_exit_calls: list[tuple[str, float, str]] = []
 
     def get_monitored(self) -> list[SimpleNamespace]:
         return self._positions
 
-    async def book_partial(self, agent_trade_id: str, fraction: float, price: float) -> None:
+    async def book_partial(
+        self, agent_trade_id: str, fraction: float, price: float, profit: bool = True
+    ) -> None:
         self.book_partial_calls.append((agent_trade_id, fraction, price))
+        self.book_partial_profit.append(profit)
 
     async def force_exit(self, agent_trade_id: str, price: float, reason: str) -> None:
         self.force_exit_calls.append((agent_trade_id, price, reason))
@@ -125,4 +129,6 @@ async def test_reduce_decision_trims_instead_of_fully_closing(tmp_path) -> None:
 
     # REDUCE: trims to suggested_quantity (5 of 10 -> fraction 0.5), position stays open.
     assert order_monitor.book_partial_calls == [("TRD-1", 0.5, 105.0)]
+    # A risk trim must not mark the strategy's profit partial as taken.
+    assert order_monitor.book_partial_profit == [False]
     assert order_monitor.force_exit_calls == [("TRD-2", 108.0, "GAP_RISK_CLOSE")]

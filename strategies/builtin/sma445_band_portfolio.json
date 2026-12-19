@@ -1,0 +1,60 @@
+{
+  "_options": {
+    "_note": "Details removed from the public copy."
+  },
+  "meta": {
+    "name": "sma445_band_portfolio",
+    "display_name": "SMA445 Band Portfolio (paper own book)",
+    "version": "2.0",
+    "product": "DELIVERY",
+    "direction": "LONG",
+    "timeframe": "DAILY"
+  },
+  "universe_filter": {
+    "exchanges": [
+      "NSE"
+    ],
+    "index_filter": "NIFTY500"
+  },
+  "entry_conditions": {
+    "logic": "AND",
+    "conditions": [
+      {
+        "name": "low_crosses_above_sma445_high",
+        "type": "PATTERN",
+        "params": {
+          "pattern": "sma_band_low_cross",
+          "period": 445
+        }
+      },
+      {
+        "name": "no_35pct_day_in_445_sessions",
+        "type": "PATTERN",
+        "params": {
+          "pattern": "no_big_move",
+          "lookback": 445,
+          "max_move_pct": 35
+        }
+      }
+    ]
+  },
+  "stop_loss": {
+    "method": "sma_band",
+    "period": 445,
+    "buffer_pct": 20.0,
+    "max_sl_pct": 8.0
+  },
+  "target": {
+    "method": "risk_reward",
+    "ratio": 50.0
+  },
+  "exit_conditions": {
+    "trailing_stop": {
+      "method": "sma_band",
+      "period": 445,
+      "buffer_pct": 20.0
+    },
+    "trail_activation_r": 0.0,
+    "band_exit_period": 445
+  }
+}

@@ -15,13 +15,12 @@ import { useAdvancedStore } from './store/advancedStore';
 const OrderMonitor = lazy(() => import('./components/OrderMonitor').then((m) => ({ default: m.OrderMonitor })));
 const Alerts = lazy(() => import('./components/Alerts').then((m) => ({ default: m.Alerts })));
 const NewsSentiment = lazy(() => import('./components/NewsSentiment').then((m) => ({ default: m.NewsSentiment })));
-const SelfHealing = lazy(() => import('./components/SelfHealing').then((m) => ({ default: m.SelfHealing })));
 const AIInsights = lazy(() => import('./components/AIInsights').then((m) => ({ default: m.AIInsights })));
 const AgentStatus = lazy(() => import('./components/AgentStatus').then((m) => ({ default: m.AgentStatus })));
 const Configuration = lazy(() => import('./components/Configuration').then((m) => ({ default: m.Configuration })));
 const AdvancedOrderMonitor = lazy(() => import('./components/AdvancedOrderMonitor').then((m) => ({ default: m.AdvancedOrderMonitor })));
 const RealTimeNews = lazy(() => import('./components/RealTimeNews').then((m) => ({ default: m.RealTimeNews })));
-const AdvancedSelfHealing = lazy(() => import('./components/AdvancedSelfHealing').then((m) => ({ default: m.AdvancedSelfHealing })));
+const Watcher = lazy(() => import('./components/Watcher').then((m) => ({ default: m.Watcher })));
 const Intelligence = lazy(() => import('./components/Intelligence').then((m) => ({ default: m.Intelligence })));
 const Learning = lazy(() => import('./components/Learning'));
 const StrategyStudio = lazy(() => import('./components/StrategyStudio').then((m) => ({ default: m.StrategyStudio })));
@@ -39,13 +38,12 @@ const TAB_CHUNKS: Array<() => Promise<unknown>> = [
   () => import('./components/OrderMonitor'),
   () => import('./components/Alerts'),
   () => import('./components/NewsSentiment'),
-  () => import('./components/SelfHealing'),
   () => import('./components/AIInsights'),
   () => import('./components/AgentStatus'),
   () => import('./components/Configuration'),
   () => import('./components/AdvancedOrderMonitor'),
   () => import('./components/RealTimeNews'),
-  () => import('./components/AdvancedSelfHealing'),
+  () => import('./components/Watcher'),
   () => import('./components/Intelligence'),
   () => import('./components/Learning'),
   () => import('./components/StrategyStudio'),
@@ -65,6 +63,7 @@ const TAB_CHUNKS: Array<() => Promise<unknown>> = [
 // an idle server were taking 8-9s under that self-inflicted load — past the 8s
 // client timeout, which is what flipped the agent badge to "Stopped".
 const REFRESH_INTERVAL_MS = 5000;
+const TOAST_POLL_MS = 1000;
 
 function AppContent() {
   // Selector subscriptions, not `useTradingStore()`. A bare store call re-renders
@@ -72,6 +71,7 @@ function AppContent() {
   // store write, and one refresh cycle performs ~19 separate writes.
   const activeTab = useTradingStore((s) => s.activeTab);
   const refreshData = useTradingStore((s) => s.refreshData);
+  const pollTradeToasts = useTradingStore((s) => s.pollTradeToasts);
   const refreshAdvancedData = useAdvancedStore((s) => s.refreshAdvancedData);
 
   useEffect(() => {
@@ -86,6 +86,13 @@ function AppContent() {
     }, REFRESH_INTERVAL_MS);
     return () => clearInterval(interval);
   }, [refreshData, refreshAdvancedData]);
+
+  useEffect(() => {
+    // Order toasts: own 1 s loop, so they arrive with Telegram, not with the 5 s refresh.
+    void pollTradeToasts();
+    const id = setInterval(() => void pollTradeToasts(), TOAST_POLL_MS);
+    return () => clearInterval(id);
+  }, [pollTradeToasts]);
 
   useEffect(() => {
     // Download every lazy tab chunk once the landing view is idle, so the FIRST visit
@@ -109,8 +116,6 @@ function AppContent() {
         return <Alerts />;
       case 'news':
         return <NewsSentiment />;
-      case 'self-healing':
-        return <SelfHealing />;
       case 'insights':
         return <AIInsights />;
       case 'agent':
@@ -122,8 +127,8 @@ function AppContent() {
         return <AdvancedOrderMonitor />;
       case 'realtime-news':
         return <RealTimeNews />;
-      case 'advanced-healing':
-        return <AdvancedSelfHealing />;
+      case 'watcher':
+        return <Watcher />;
       case 'intelligence':
         return <Intelligence />;
       case 'learning':

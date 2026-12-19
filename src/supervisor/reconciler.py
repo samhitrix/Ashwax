@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from src.infrastructure import alert_display
 from src.market.calendar import is_trading_day
 from src.notifications import EventKind, notify
 from src.notifications.events import Segment
@@ -362,7 +363,7 @@ class Reconciler:
         return False
 
     @staticmethod
-    def _alert(title: str, reason: str) -> None:
+    def _alert(title: str, reason: str, **extra: Any) -> None:
         try:
             notify(
                 EventKind.STRATEGY_ERROR,
@@ -372,6 +373,7 @@ class Reconciler:
                 title=title,
                 strategy="reconciler",
                 reason=reason,
+                **extra,
             )
         except Exception:  # noqa: BLE001 -- notify() must never fail reconciliation
             pass
@@ -415,6 +417,7 @@ class Reconciler:
                     f"UNMANAGED POSITION AT BROKER: {symbol}",
                     "Open intraday position this system cannot match to any trade. "
                     "No stop or exit is managed for it. Check Kite.",
+                    display=alert_display.unmanaged(symbol, self._broker_name or "kite"),
                 )
         for symbol, product in sync.closed:
             _LOG.info("external_position_closed symbol=%s product=%s", symbol, product)

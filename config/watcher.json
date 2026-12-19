@@ -1,0 +1,154 @@
+{
+  "enabled": true,
+  "tick_s": 30,
+  "check_timeout_s": 20,
+  "clear_after_runs": 2,
+  "heartbeat_dead_s": 90,
+  "fix": {
+    "enabled": false,
+    "max_tries_per_day": 2,
+    "verify_after_s": 420
+  },
+  "notify": {
+    "p2_batch_minutes": 15,
+    "p3_digest_hhmm": "15:50",
+    "reminder_hhmm": "09:05",
+    "alive_hhmm": "08:45"
+  },
+  "checks": {
+    "orders.unfilled": {
+      "mis_minutes": 20,
+      "cnc_grace_minutes": 30
+    },
+    "orders.no_stop": {},
+    "orders.mis_past_flat_by": {
+      "grace_minutes": 5
+    },
+    "orders.options_past_expiry": {
+      "grace_minutes": 10
+    },
+    "orders.duplicate_symbol": {},
+    "orders.outside_window": {},
+    "money.closed_missing_pnl": {
+      "lookback_days": 3
+    },
+    "money.pnl_mismatch": {
+      "enabled": true,
+      "tolerance_pct": 0.5,
+      "lookback_days": 3
+    },
+    "money.fill_outside_bar": {
+      "tolerance_pct": 0.1,
+      "paper_tolerance_pct": 0.4,
+      "lookback_days": 3
+    },
+    "money.loss_beyond_risk": {
+      "loss_risk_multiple": 1.5,
+      "lookback_days": 3
+    },
+    "money.recon_stale_or_gaps": {
+      "stale_minutes": 15
+    },
+    "live.engine_heartbeat": {
+      "dead_s": 120
+    },
+    "live.loop_dead": {
+      "dead_s": 120,
+      "one_shot": [
+        "_startup_ohlcv_backfill",
+        "worker_pool",
+        "supervisor",
+        "ingester",
+        "_notifier_supervisor_loop",
+        "_kite_token_refresh_loop",
+        "_angel_token_refresh_loop",
+        "_flattrade_token_refresh_loop",
+        "_flattrade_stop_watchdog_loop",
+        "_options_seller_vol_loop"
+      ]
+    },
+    "live.loop_stale": {
+      "dead_s": 120,
+      "start_grace_s": 60,
+      "recorder_lag_s": 30,
+      "conditional": [
+        "_closed_fill_sweep_loop",
+        "_notifier_supervisor_loop",
+        "_kite_token_refresh_loop",
+        "_angel_token_refresh_loop",
+        "_flattrade_token_refresh_loop",
+        "_flattrade_stop_watchdog_loop",
+        "_options_seller_vol_loop"
+      ]
+    },
+    "live.candles_stale": {
+      "stale_minutes": 25
+    },
+    "live.telegram_failures": {
+      "window_minutes": 60
+    },
+    "logs.error_burst": {
+      "per_5min": 40
+    },
+    "logs.repeat_exception": {
+      "count": 30,
+      "window_min": 10
+    },
+    "logs.new_exception": {
+      "lookback_days": 14,
+      "max_seen": 3000
+    },
+    "logs.telegram_parse": {
+      "window_min": 60
+    },
+    "logs.broker_auth": {
+      "pattern": "Incorrect `api_key` or `access_token`",
+      "count": 3,
+      "window_min": 5
+    }
+  },
+  "loops": {
+    "_reconciliation_loop": {
+      "max_gap_s": 121
+    },
+    "_fix_request_loop": {
+      "max_gap_s": 180
+    },
+    "_closed_fill_sweep_loop": {
+      "max_gap_s": 225
+    },
+    "_crm_loop": {
+      "max_gap_s": 36
+    },
+    "_monitor_loop": {
+      "max_gap_s": 36
+    },
+    "_equity_loop": {
+      "max_gap_s": 210
+    },
+    "_ohlcv_intraday_loop": {
+      "max_gap_s": 921
+    },
+    "_intraday_signal_scan_loop": {
+      "max_gap_s": 1539
+    },
+    "_swing_signal_scan_loop": {
+      "max_gap_s": 1075
+    },
+    "_options_structure_exit_loop": {
+      "max_gap_s": 2715
+    },
+    "_flattrade_stop_watchdog_loop": {
+      "max_gap_s": 45
+    },
+    "_seller_desk_loop": {
+      "max_gap_s": 915
+    },
+    "_options_intraday_short_premium_loop": {
+      "max_gap_s": 60
+    },
+    "_options_trend_call_buyer_loop": {
+      "max_gap_s": 90
+    }
+  }
+}

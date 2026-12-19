@@ -128,7 +128,7 @@ async def test_get_instruments_nfo_rows() -> None:
     adapter, _, _ = _adapter(lambda *_: {})
     insts = await adapter.get_instruments("NFO")
     assert len(insts) == 4
-    pe = next(i for i in insts if i.symbol == "NIFTY29DEC26P21050")
+    pe = next(i for i in insts if i.symbol == "NIFTY26DEC21050PE")
     assert (pe.instrument_type, pe.strike, pe.lot_size, pe.name) == ("PE", 21050.0, 65, "NIFTY")
 
 
@@ -587,7 +587,10 @@ def test_normalize_tick_without_ltp_raises() -> None:
         normalize_tick({"t": "tf", "e": "NSE", "tk": "2885", "v": "10"})
 
 
-async def test_get_order_margin_still_not_implemented() -> None:
+async def test_get_order_margin_is_refused_while_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(adapter_mod._CAPS, "margin_api_verified", False)
     adapter, _, _ = _adapter(lambda *_: {})
     with pytest.raises(NotImplementedError):
         await adapter.get_order_margin([])

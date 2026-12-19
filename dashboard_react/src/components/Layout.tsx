@@ -23,14 +23,19 @@ import {
 import { useTradingStore } from '../store/tradingStore';
 import { useThemeStore } from '../store/themeStore';
 import { cn } from '../utils/cn';
+import { useApi } from '../hooks/useApi';
+import { needsRedDot } from '../utils/watcherStatus';
+import type { WatcherStatus } from '../types/watcher';
 import { AlertToast } from './AlertToast';
 import { IndexTicker } from './IndexTicker';
+import { HeaderClock } from './HeaderClock';
 
 interface NavItem {
   id: string;
   label: string;
   icon: ReactNode;
   badge?: number;
+  dot?: 'red' | 'grey';
 }
 
 const navItems: NavItem[] = [
@@ -45,7 +50,7 @@ const navItems: NavItem[] = [
   { id: 'learning', label: '🎓 Learning', icon: <BookOpen className="w-5 h-5" /> },
   { id: 'agent', label: 'Agent Status', icon: <Bot className="w-5 h-5" /> },
   { id: 'system-health', label: '🛡️ System Health', icon: <Shield className="w-5 h-5" /> },
-  { id: 'advanced-healing', label: '🔧 Self-Healing+', icon: <Zap className="w-5 h-5" /> },
+  { id: 'watcher', label: 'Watcher', icon: <Zap className="w-5 h-5" /> },
   { id: 'config', label: 'Configuration', icon: <Settings className="w-5 h-5" /> },
   { id: 'alerts', label: 'Alerts', icon: <AlertTriangle className="w-5 h-5" /> },
   { id: 'trades', label: '💰 Trades & P&L', icon: <TrendingUp className="w-5 h-5" /> },
@@ -72,6 +77,17 @@ export function Layout({ children }: LayoutProps) {
   const theme = useThemeStore((s) => s.theme);
   const toggleTheme = useThemeStore((s) => s.toggleTheme);
 
+  // Dot on the Watcher item. Polled every 30 s (one cheap query). Red: watcher enabled but down, or a
+  // P1 is open (a disabled watcher is never red). Grey: the status cannot be fetched, so it is
+  // unknown. Never silently absent while the fetch is failing.
+  const watcher = useApi<WatcherStatus>('/api/watcher/status', 30000);
+  const watcherDot: 'red' | 'grey' | undefined =
+    watcher.error !== null
+      ? 'grey'
+      : watcher.data !== null && needsRedDot(watcher.data)
+        ? 'red'
+        : undefined;
+
   const unresolvedAlerts = systemAlerts.filter((a) => a.tier === 'CRITICAL' || a.tier === 'EMERGENCY').length;
   const activeInsights = insights.filter((i) => i.actionable).length;
 
@@ -85,6 +101,9 @@ export function Layout({ children }: LayoutProps) {
     }
     if (item.id === 'positions') {
       return { ...item, badge: positions.length };
+    }
+    if (item.id === 'watcher' && watcherDot) {
+      return { ...item, dot: watcherDot };
     }
     return item;
   });
@@ -122,8 +141,12 @@ export function Layout({ children }: LayoutProps) {
                 agentState.isActive ? 'bg-green-400 animate-pulse' : 'bg-red-400'
               )} />
               {agentState.isActive ? 'Agent Active' : 'Agent Stopped'}
-              <span className="text-xs opacity-70">({agentState.mode})</span>
+              <span className="text-xs opacity-70">
+                ({agentState.mode === 'MIXED' ? 'PAPER + LIVE' : agentState.mode})
+              </span>
             </div>
+
+            <HeaderClock />
 
             {/* Circuit Breaker Status */}
             <div className="flex items-center gap-2">
@@ -172,6 +195,12 @@ export function Layout({ children }: LayoutProps) {
                 {!/^[^\x00-\x7F]/.test(item.label) && item.icon}
                 {item.label}
               </div>
+              {item.dot && (
+                <span
+                  className={cn('w-2.5 h-2.5 rounded-full', item.dot === 'red' ? 'bg-red-500' : 'bg-gray-500')}
+                  title={item.dot === 'red' ? 'Watcher down or a P1 finding is open' : 'Watcher status unknown (cannot reach the API)'}
+                />
+              )}
               {item.badge !== undefined && item.badge > 0 && (
                 <span className={cn(
                   'px-2 py-0.5 rounded-full text-xs font-semibold',

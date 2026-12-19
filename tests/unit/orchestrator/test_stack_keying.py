@@ -202,8 +202,9 @@ _ALLOWED: dict[str, dict[str, int]] = {
         '_regime_trades["live"].setdefault((strat, regime), []).append(': 1,
         '_universe_outcomes["live"].setdefault(strat, []).append(t)': 1,
         'if mode_key == "paper" and not _new_trades_paper:': 2,
-        # _fetch_closed_trades_from_db(mode=...): table selector argument
-        'elif mode == "paper":': 1,
+        # _fetch_closed_trades_from_db(mode=...) and the options closed-positions fetcher
+        #: table/row selector arguments
+        'elif mode == "paper":': 2,
         # options exit tracking: segment mode label from _segment_mode()
         '_opt_is_paper = _segment_mode(shared, "options") == "paper"': 1,
         # learning promotion: registry execution_mode value
@@ -212,8 +213,9 @@ _ALLOWED: dict[str, dict[str, int]] = {
         # _resolve_is_paper: registry execution_mode value
         'if _override == "live":': 1,
         # _enforce_intraday_daily_loss_breaker(mode=CRM mode label) and
-        # _fetch_closed_trades_from_db(mode=table selector)
-        'if mode == "live":': 2,
+        # _fetch_closed_trades_from_db(mode=table selector), options closed-positions fetcher
+        # (is_paper filter, earlier)
+        'if mode == "live":': 3,
         # _enforce_intraday_daily_loss_breaker: CRM mode label guard before the paper flatten
         'if mode != "paper":': 1,
         # learning loops: per-mode outcome buckets (paper_trades vs trades)
@@ -237,7 +239,10 @@ _ALLOWED: dict[str, dict[str, int]] = {
         # boot: options desk registry execution_mode override
         '_options_is_paper = _opt_override == "paper"': 1,
     },
-    "src/notifications/summary.py": {},
+    "src/notifications/summary.py": {
+        # EOD summary split into paper vs live sections, keyed by display label
+        'live=by_mode["live"],': 1,
+    },
 }
 
 

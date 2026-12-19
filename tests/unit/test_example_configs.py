@@ -34,12 +34,21 @@ def test_examples_never_enable_real_money() -> None:
 
 
 def _strip_safety(node):  # type: ignore[no-untyped-def]
-    """Drop the exact keys the examples are allowed to differ on."""
+    """Drop the exact keys the examples are allowed to differ on. total_capital_rupees is the
+    operator's real account size: the examples are a public template and keep a placeholder.
+    broker: examples route every strategy to "paper", never a real broker."""
     if isinstance(node, dict):
         return {
             k: _strip_safety(v)
             for k, v in node.items()
-            if k not in ("paper_mode", "paper_mode_locked", "execution_mode")
+            if k
+            not in (
+                "paper_mode",
+                "paper_mode_locked",
+                "execution_mode",
+                "total_capital_rupees",
+                "broker",
+            )
         }
     if isinstance(node, list):
         return [_strip_safety(v) for v in node]

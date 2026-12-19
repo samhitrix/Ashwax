@@ -11,6 +11,8 @@ from src.brokers.base import Order, OrderRequest
 from src.options.options_leg_executor import OptionsLegExecutor
 from src.options.structure_selector import OptionLeg
 
+from tests.unit.options.test_desk_broker_executors import _capture_alerts
+
 
 def _leg(strike: float, direction: str, instrument_type: str = "CE") -> OptionLeg:
     return OptionLeg(
@@ -126,6 +128,7 @@ async def test_protection_leg_times_out_closes_any_that_filled() -> None:
         order = await orig(order_id)
         if order.symbol == "NIFTY23500PE":
             order.status = "OPEN"  # force perpetual timeout for this leg
+            order.filled_quantity = 0
         return order
 
     broker.get_order_status = _patched  # type: ignore[method-assign]
@@ -153,6 +156,7 @@ async def test_income_zero_fills_closes_protection() -> None:
         order = await orig(order_id)
         if order.symbol == "NIFTY24400CE":  # income leg never fills
             order.status = "OPEN"
+            order.filled_quantity = 0
         return order
 
     broker.get_order_status = _patched  # type: ignore[method-assign]
@@ -176,6 +180,7 @@ async def test_income_partial_fill_is_degraded_not_emergency() -> None:
         order = await orig(order_id)
         if order.symbol == "NIFTY24500CE":  # this one income leg never fills
             order.status = "OPEN"
+            order.filled_quantity = 0
         return order
 
     broker.get_order_status = _patched  # type: ignore[method-assign]
@@ -295,6 +300,7 @@ async def test_roll_leg_returns_none_when_new_leg_fails_to_fill() -> None:
         order = await orig(order_id)
         if order.symbol == "NIFTY23800CE":  # the new leg never fills
             order.status = "OPEN"
+            order.filled_quantity = 0
         return order
 
     broker.get_order_status = _patched  # type: ignore[method-assign]
@@ -352,3 +358,168 @@ def test_product_survives_db_round_trip() -> None:
 
     leg = replace(_leg(24400, "SELL", "CE"), product="INTRADAY")
     assert OptionLeg(**_serialize_leg(leg)) == leg
+
+
+# earlier: the second leg of a live straddle was refused for margin (place_order RAISED), so the
+# filled first leg was neither recorded nor bought back -- a naked short with no stop.
+class _RefusingBroker(_FakeBroker):
+    """place_order raises for `refuse` symbols; `no_close` makes the emergency close raise too."""
+
+    def __init__(self, refuse: set[str], *, no_close: bool = False) -> None:
+        super().__init__(fills_after=1)
+        self._refuse = refuse
+        self._no_close = no_close
+
+    async def place_order(self, order: OrderRequest) -> str:
+        if order.tag == "opt-emergency-close":
+            if self._no_close:
+                raise RuntimeError("close refused")
+        elif order.symbol in self._refuse:
+            raise RuntimeError("Insufficient funds")
+        return await super().place_order(order)
+
+
+async def test_refused_second_leg_buys_back_the_filled_first_leg_and_alerts(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    alerts = _capture_alerts(monkeypatch)
+    broker = _RefusingBroker({"NIFTY24400CE"})
+    result = await _executor(broker).execute_structure(
+        protection_legs=[],
+        income_legs=[_leg(24400, "SELL", "PE"), _leg(24400, "SELL", "CE")],
+        signal_id="SIG1",
+    )
+    assert result.outcome == "PARTIAL_EMERGENCY_CLOSED"
+    closes = [o for o in broker.placed if o.tag == "opt-emergency-close"]
+    assert [(o.symbol, o.direction, o.quantity) for o in closes] == [("NIFTY24400PE", "BUY", 25)]
+    assert len(alerts) == 1 and "NIFTY24400CE" in alerts[0]["msg"]
+
+
+async def test_refused_short_closes_the_other_short_before_the_wing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    _capture_alerts(monkeypatch)
+    broker = _RefusingBroker({"NIFTY24400CE"})
+    result = await _executor(broker).execute_structure(
+        protection_legs=[_leg(23600, "BUY", "PE")],
+        income_legs=[_leg(24000, "SELL", "PE"), _leg(24400, "SELL", "CE")],
+        signal_id="SIG1",
+    )
+    assert result.outcome == "PARTIAL_EMERGENCY_CLOSED"
+    closes = [o.symbol for o in broker.placed if o.tag == "opt-emergency-close"]
+    assert closes == ["NIFTY24000PE", "NIFTY23600PE"]  # short first, then its wing
+
+
+async def test_refused_first_leg_places_and_closes_nothing(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    _capture_alerts(monkeypatch)
+    broker = _RefusingBroker({"NIFTY24400PE"})
+    result = await _executor(broker).execute_structure(
+        protection_legs=[],
+        income_legs=[_leg(24400, "SELL", "PE"), _leg(24400, "SELL", "CE")],
+        signal_id="SIG1",
+    )
+    assert result.outcome == "ALL_REJECTED"
+    assert broker.placed == []
+
+
+async def test_refused_leg_with_a_failing_buy_back_names_the_open_leg(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    alerts = _capture_alerts(monkeypatch)
+    broker = _RefusingBroker({"NIFTY24400CE"}, no_close=True)
+    result = await _executor(broker).execute_structure(
+        protection_legs=[],
+        income_legs=[_leg(24400, "SELL", "PE"), _leg(24400, "SELL", "CE")],
+        signal_id="SIG1",
+    )
+    assert result.outcome == "PARTIAL_CLOSE_FAILED"  # something is still open at the broker
+    assert "STILL OPEN" in alerts[-1]["msg"] and "NIFTY24400PE" in alerts[-1]["msg"]
+
+
+async def test_product_quantities_keeps_mis_and_nrml_apart() -> None:
+    from types import SimpleNamespace
+
+    def _p(qty: int, direction: str, product: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            exchange="BFO", symbol="X", quantity=qty, direction=direction, product=product
+        )
+
+    broker = _FakeBroker()
+
+    async def _positions() -> list[SimpleNamespace]:
+        return [_p(20, "short", "INTRADAY"), _p(20, "short", "MARGIN")]
+
+    broker.get_positions = _positions  # type: ignore[attr-defined]
+    assert await _executor(broker).product_quantities() == {
+        ("BFO:X", "INTRADAY"): -20,
+        ("BFO:X", "MARGIN"): -20,
+    }
+
+
+# --- exchange-resting stop primitives (the design notes) ---
+
+
+class _StopBroker(_FakeBroker):
+    """Real-fill broker (no hint_prices) with scripted modify / status for one resting stop."""
+
+    def __init__(self, *, modify_raises: bool = False, status_after: str = "FILLED") -> None:
+        super().__init__(fills_after=1)
+        self.modified: list[tuple[str, dict[str, object]]] = []
+        self._modify_raises = modify_raises
+        self._status_after = status_after
+
+    async def modify_order(self, order_id: str, params: dict[str, object]) -> str:
+        self.modified.append((order_id, dict(params)))
+        if self._modify_raises:
+            raise RuntimeError("modify refused")
+        return order_id
+
+    async def get_order_status(self, order_id: str) -> Order:
+        order = await super().get_order_status(order_id)
+        if order_id == "OID0" and self._modify_raises:
+            order.status = self._status_after
+        order.average_price = 61.5
+        return order
+
+
+async def test_place_stop_sends_sl_buy_for_short_leg() -> None:
+    broker = _StopBroker()
+    oid = await _executor(broker).place_stop(_leg(24000, "SELL"), 49.2, 52.64, "POS1")
+    req = broker.placed[0]
+    assert oid == "OID0"
+    assert (req.order_type, req.direction, req.tag) == ("SL", "BUY", "opt-xstop")
+    assert (req.trigger_price, req.price, req.quantity) == (49.2, 52.64, 25)
+
+
+async def test_close_via_stop_modifies_same_order_to_limit() -> None:
+    broker = _StopBroker()
+    ex = _executor(broker)
+    oid = await ex.place_stop(_leg(24000, "SELL"), 49.2, 52.64, "POS1")
+    fill = await ex.close_via_stop(_leg(24000, "SELL"), oid, 60.0, "POS1")
+    assert fill == 61.5
+    assert broker.modified == [("OID0", {"order_type": "LIMIT", "price": 60.0})]
+    assert len(broker.placed) == 1  # no second exit order
+
+
+async def test_close_via_stop_modify_refused_but_already_filled_returns_fill() -> None:
+    broker = _StopBroker(modify_raises=True, status_after="FILLED")
+    ex = _executor(broker)
+    oid = await ex.place_stop(_leg(24000, "SELL"), 49.2, 52.64, "POS1")
+    assert await ex.close_via_stop(_leg(24000, "SELL"), oid, 60.0, "POS1") == 61.5
+    assert len(broker.placed) == 1
+
+
+async def test_close_via_stop_modify_refused_and_cancelled_falls_back_to_market() -> None:
+    broker = _StopBroker(modify_raises=True, status_after="CANCELLED")
+    ex = _executor(broker)
+    oid = await ex.place_stop(_leg(24000, "SELL"), 49.2, 52.64, "POS1")
+    await ex.close_via_stop(_leg(24000, "SELL"), oid, 60.0, "POS1")
+    assert broker.cancelled == ["OID0"]
+    assert [o.order_type for o in broker.placed] == ["SL", "MARKET"]
+
+
+async def test_close_via_stop_still_working_after_refused_modify_raises_no_second_order() -> None:
+    broker = _StopBroker(modify_raises=True, status_after="OPEN")
+    ex = _executor(broker)
+    oid = await ex.place_stop(_leg(24000, "SELL"), 49.2, 52.64, "POS1")
+    try:
+        await ex.close_via_stop(_leg(24000, "SELL"), oid, 60.0, "POS1")
+    except RuntimeError as exc:
+        assert "no second order" in str(exc)
+    else:
+        raise AssertionError("expected RuntimeError")
+    assert len(broker.placed) == 1

@@ -1,8 +1,10 @@
 import { Clock, TrendingDown, TrendingUp } from 'lucide-react';
+import { useState } from 'react';
 import { useApi } from '../../hooks/useApi';
 import { cn } from '../../utils/cn';
 import type { ViewPosition } from './aggregate';
 import { exitText, fmtRupees, fmtSigned, fmtTime, legLabel, pnlClass, rootOf } from './format';
+import { PayoffChart } from './PayoffChart';
 import { ModeBadge, ProductBadge } from './widgets';
 
 interface LtpQuote {
@@ -68,11 +70,12 @@ function structureName(p: ViewPosition): string | null {
   return null;
 }
 
-const LEG_COLS ='grid grid-cols-[minmax(0,2.6fr)_minmax(0,0.6fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)] gap-3 items-center';
+const LEG_COLS ='grid grid-cols-[minmax(0,2.6fr)_minmax(0,0.6fr)_minmax(0,0.6fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)] gap-3 items-center';
 
 /** One options structure: header, single-line stats row, legs. */
 export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
   const isOpen = p.status === 'OPEN';
+  const [showPayoff, setShowPayoff] = useState(false);
   const away = (level: number | null | undefined) =>
     level != null && isOpen && p.pnl != null ? `${fmtRupees(Math.abs(level - p.pnl))} away` : undefined;
   const breakeven = p.breakeven?.length
@@ -109,7 +112,16 @@ export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
 
       <div className="flex flex-nowrap overflow-x-auto border border-gray-800 rounded-lg mt-4">
         <Stat label="Total P&L" value={fmtSigned(p.vTotal)} valueClass={pnlClass(p.vTotal)} />
-        <Stat label="Booked" value={fmtSigned(p.vBooked)} valueClass={pnlClass(p.vBooked)} />
+        {p.lockTrigger != null ? (
+          <Stat
+            label="Locked"
+            value={p.lockedPnl != null ? fmtSigned(p.lockedPnl) : '—'}
+            sub={p.lockedPnl != null ? 'exit if MTM falls to this' : `arms at ${fmtSigned(p.lockTrigger)}`}
+            valueClass={p.lockedPnl != null ? pnlClass(p.lockedPnl) : undefined}
+          />
+        ) : (
+          <Stat label="Booked" value={fmtSigned(p.vBooked)} valueClass={pnlClass(p.vBooked)} />
+        )}
         <Stat label="Unbooked" value={fmtSigned(p.vUnbooked)} valueClass={pnlClass(p.vUnbooked)} />
         <Stat label="Max profit" value={fmtSigned(p.maxProfit)} />
         <Stat label="Max loss" value={fmtSigned(-Math.abs(p.maxLoss))} />
@@ -130,10 +142,20 @@ export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
         <Stat label="Margin used" value={p.entryMargin != null ? fmtRupees(p.entryMargin) : '—'} sub="at entry" />
       </div>
 
+      {isOpen && !!p.payoff?.length && (
+        <div className="mt-3">
+          <button type="button" onClick={() => setShowPayoff((v) => !v)} aria-expanded={showPayoff} className="text-xs font-semibold text-indigo-400 hover:text-indigo-300">
+            {showPayoff ? 'Hide payoff' : 'Show payoff'}
+          </button>
+          {showPayoff && <PayoffChart points={p.payoff} spot={p.spot} />}
+        </div>
+      )}
+
       <div className="overflow-x-auto mt-4">
         <div className="min-w-[680px] text-sm">
           <div className={cn(LEG_COLS, 'px-2 py-2.5 text-xs text-gray-500 border-b border-gray-800')}>
             <span>Name</span>
+            <span className="text-right">Side</span>
             <span className="text-right">Lots</span>
             <span className="text-right">Avg</span>
             <span className="text-right">{isOpen ? 'LTP' : 'Exit'}</span>
@@ -162,6 +184,7 @@ export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
                     </span>
                   )}
                 </span>
+                <span className={cn('text-right text-xs font-semibold', sell ? 'text-red-400' : 'text-green-400')}>{sell ? 'SELL' : 'BUY'}</span>
                 <span className="text-right tabular-nums">{closedLeg && isOpen ? 0 : `${sell ? '−' : ''}${leg.lots}`}</span>
                 <span className="text-right tabular-nums">{leg.premium.toFixed(2)}</span>
                 <span className="text-right tabular-nums">{px != null ? px.toFixed(2) : '—'}</span>

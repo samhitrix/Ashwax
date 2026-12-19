@@ -291,6 +291,7 @@ class PaperTradingEngine:
         *,
         product: str | None = None,
         exec_broker: str | None = None,
+        exclude_strategies: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         """Day-scoped CRM counters reconstructed from today's trades (IST).
 
@@ -315,6 +316,10 @@ class PaperTradingEngine:
         `exec_broker` (live `trades` only; per-broker risk, system.per_broker_equity) scopes
         every query to the rows that broker holds; a NULL stamp means "kite" (Phase 2 rule).
         None (default) = every live broker combined, exactly as before.
+
+        `exclude_strategies` leaves those strategies' rows out of every counter -- the paper
+        own books (capital.json intraday.paper_own_book_strategies), which are bounded by their
+        own stops and must not trip intraday's shared daily-loss breaker. Empty = all rows.
         """
         if table not in ("paper_trades", "trades"):
             raise ValueError(f"daily_risk_counters: unsupported table {table!r}")
@@ -327,6 +332,9 @@ class PaperTradingEngine:
         if exec_broker is not None:
             _p += " AND COALESCE(exec_broker, 'kite') = $1"
             _args = (exec_broker,)
+        if exclude_strategies:
+            _p += f" AND strategy_name <> ALL(${len(_args) + 1}::text[])"
+            _args = (*_args, list(exclude_strategies))
         counters: dict[str, Any] = {
             "new_trades_today": 0,
             "open_position_count": 0,
@@ -423,6 +431,7 @@ class PaperTradingEngine:
         reason: str = "EOD_SQUAREOFF",
         price_mode: str = "eod_candle",
         order_monitors: list[Any] | None = None,
+        exclude_strategies: tuple[str, ...] = (),
     ) -> int:
         """Force-close open INTRADAY (MIS) paper positions directly in the DB
         (not tracker-driven, so it also closes stale rows left over from a prior
@@ -464,7 +473,11 @@ class PaperTradingEngine:
         closed = 0
         async with self._pool.acquire() as conn:
             sql = f"SELECT agent_trade_id, symbol, direction, quantity, fill_price, entry_timestamp FROM paper_trades WHERE {where}"  # noqa: S608
-            rows = await conn.fetch(sql)
+            if exclude_strategies:  # paper own books (daily-loss breaker only; EOD closes all)
+                sql += " AND strategy_name <> ALL($1::text[])"
+                rows = await conn.fetch(sql, list(exclude_strategies))
+            else:
+                rows = await conn.fetch(sql)
             ltp_map: dict[str, float] = {}
             if price_mode == "ltp" and rows:
                 try:

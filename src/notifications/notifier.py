@@ -115,7 +115,7 @@ class Notifier:
         tab is for things that need attention. Independent of the Telegram send
         result, so the tab is complete even when Telegram is down."""
         try:
-            from src.infrastructure import operator_alerts
+            from src.infrastructure import alert_display, operator_alerts
             from src.strategies.llm_intraday.funnel import FAILURE_OUTCOMES
 
             failed = (
@@ -125,10 +125,12 @@ class Notifier:
             )
             if not failed:
                 return
+            display = alert_display.from_event(ev)
             operator_alerts.mirror_notification(
                 text,
                 source=f"telegram:{ev.kind.value}:{ev.symbol or ev.agent_trade_id or '-'}",
                 tier="ALERT",
+                display=display,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -140,7 +142,9 @@ class Notifier:
         if self._throttler.in_startup_quiet_window() and ev.kind not in (
             EventKind.EXIT,
             EventKind.ENTRY_FILL,
+            EventKind.ORDER_WAITING,
             EventKind.PARTIAL_BOOK,
+            EventKind.BROKER_LOGIN,  # the boot check lands inside this window
         ):
             return
 
@@ -229,6 +233,7 @@ class Notifier:
                 f"Telegram notifications failing ({self._consecutive_failures} in a row) — "
                 "trades are executing normally, only phone alerts are affected.",
                 source="notifications",
+                display={"mode": "SYSTEM"},
             )
         except Exception as exc:
             _LOG.warning("notification_outage_alert_failed err=%s", exc)

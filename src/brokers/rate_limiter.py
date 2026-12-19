@@ -68,18 +68,22 @@ ANGEL_ONE_RATE_LIMITS: dict[str, float] = {
     "general": 1.0,
 }
 
-# Flattrade Pi API v2 caps as (per_second, per_minute) — Phase 0 findings A1
-# ([FT-DOC] `order:{perSecond:10,perMinute:40}`, `api:{perSecond:40,perMinute:200}`).
+# Flattrade Pi API v2 caps as (per_second, per_minute). Documented (Phase 0
+# findings A1): `order` 10/s 40/min, other calls 40/s 200/min. The real account
+# refused an 11th request within one second ("Order Recieved 11 ... exceeds Limit
+# 10") on a quote call, so the limit looks shared by orders and data. The two
+# per-second lanes therefore add up to 9, one spare for network bunching, and are
+# kept apart (as for Kite) so an order never queues behind price requests.
 #   order: PlaceOrder/ModifyOrder/CancelOrder/ExitSNOOrder and the GTT/OCO
-#          place/modify/cancel calls (the client routes these here).
+#          place/modify/cancel calls (the client routes these here). 4/s sends a
+#          four-leg structure without waiting.
 #   general: every other endpoint.
 # Both caps bind, so these are enforced with SlidingWindowBucket rather than a
-# single-rate TokenBucket: a token bucket with burst 10 at 40/60 s would allow
-# 10 + 40 = 50 orders in the first minute. The account's real ceiling can be
-# lower (rejection "exceeds Limit N"); that surfaces as a FlattradeError.
+# single-rate TokenBucket: a token bucket would allow a burst on top of the
+# per-minute cap.
 FLATTRADE_RATE_LIMITS: dict[str, tuple[int, int]] = {
-    "order": (10, 40),
-    "general": (40, 200),
+    "order": (4, 40),
+    "general": (5, 200),
 }
 
 _DEFAULT_CATEGORY = "general"
@@ -189,6 +193,18 @@ class SlidingWindowBucket:
         return True
 
 
+def _flattrade_buckets(clock: Callable[[], float]) -> dict[str, _Bucket]:
+    return {
+        cat: SlidingWindowBucket([(per_s, 1.0), (per_min, 60.0)], clock=clock)
+        for cat, (per_s, per_min) in FLATTRADE_RATE_LIMITS.items()
+    }
+
+
+# Only the windows are shared: each RateLimiter keeps its own asyncio locks, which
+# must not cross event loops.
+_FLATTRADE_PROCESS_BUCKETS = _flattrade_buckets(time.monotonic)
+
+
 class RateLimiter:
     """
     Per-category token-bucket limiter.
@@ -278,13 +294,15 @@ class RateLimiter:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> RateLimiter:
-        """Construct a limiter enforcing Flattrade's per-second AND per-minute caps."""
+        """Construct a limiter enforcing Flattrade's per-second AND per-minute caps.
+
+        The caps are per account, so on the real clock every limiter in the process
+        draws from the same windows; an injected clock gets its own.
+        """
+        shared = clock is time.monotonic
         return cls(
             {cat: per_min / 60.0 for cat, (_per_s, per_min) in FLATTRADE_RATE_LIMITS.items()},
             clock=clock,
             sleep=sleep,
-            buckets={
-                cat: SlidingWindowBucket([(per_s, 1.0), (per_min, 60.0)], clock=clock)
-                for cat, (per_s, per_min) in FLATTRADE_RATE_LIMITS.items()
-            },
+            buckets=_FLATTRADE_PROCESS_BUCKETS if shared else _flattrade_buckets(clock),
         )

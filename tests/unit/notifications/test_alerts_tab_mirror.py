@@ -134,3 +134,29 @@ async def test_a_broken_alert_manager_never_blocks_telegram(_mgr) -> None:
     oa.configure(_Boom())
     tr = await _send(NotificationEvent(EventKind.ENTRY_FILL, is_paper=True, symbol="X"))
     assert tr.sent  # Telegram delivery unaffected
+
+
+@pytest.mark.asyncio
+async def test_mirrored_alert_carries_a_readable_display_and_telegram_is_unchanged(_mgr) -> None:
+    from src.notifications.formatter import format_event
+
+    ev = NotificationEvent(
+        EventKind.LLM_FUNNEL,
+        is_paper=True,
+        symbol="FOOCO",
+        payload={
+            "agent": "no_such_agent",
+            "stage": "execution",
+            "outcome": "refused",
+            "reason": "already_traded_today",
+            "detail": "",
+        },
+    )
+    tr = await _send(ev)
+    assert tr.sent == [format_event(ev)]
+    (alert,) = _mgr.active()
+    assert alert.tier == AlertTier.ALERT
+    item = alert.to_item()
+    assert item["title"] == "FOOCO trade idea refused"
+    assert item["reason"] == "This stock was already traded today."
+    assert "mode" not in item  # agent not in the registry: no guessed tag

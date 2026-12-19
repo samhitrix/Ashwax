@@ -31,6 +31,10 @@
     "_what_this_means": "Index options strategies (spreads, condors, butterflies) run inside the seller desk. One STRATEGY = one registry entry (options_seller_desk_v3, nifty_weekly_condor_simple, options_expiry_day) = one structure, all legs and all lots -- never counted by legs.",
     "max_structure_loss_per_strategy": "0.75%",
     "_max_structure_loss_per_strategy_rule": "The structure's defined max loss (wing minus credit) x lots must fit under this. Lots = floor(this rupee amount / max-loss-per-lot), so lot count grows automatically with equity. If 0 lots fit, the trade is refused with 'capital too small for this structure' -- never silently resized.",
+    "max_structure_loss_per_strategy_overrides": {
+      "_rule": "Details removed from the public copy.",
+      "nifty_weekly_iron_condor": "2%"
+    },
     "max_loss_per_day_per_strategy": "0.25%",
     "_max_loss_per_day_per_strategy_rule": "When ONE strategy's realized + open loss TODAY reaches this, close THAT strategy's open position(s) only, latch it off until the next trading day (survives a restart), and alert. Other strategies are untouched.",
     "max_loss_per_day_all_options_strategies": "0.5%",
@@ -82,6 +86,14 @@
     "max_open_trades": 6,
     "max_new_trades_per_day": 6,
     "max_new_trades_per_day_per_strategy": 3,
+    "paper_own_book_strategies": {
+      "_what_this_means": "Details removed from the public copy.",
+      "_llm_trader_vol_fade": "Details removed from the public copy.",
+      "llm_trader_vol_fade": {
+        "notional_per_trade": "7.5%",
+        "max_loss_per_trade": "0.7%"
+      }
+    },
     "min_qty_floor": {
       "_what_this_means": "Details removed from the public copy.",
       "enabled_paper": false,

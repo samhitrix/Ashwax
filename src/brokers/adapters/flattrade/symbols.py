@@ -7,9 +7,11 @@ Facts (docs/superpowers/specs/2026-10-15-phase0-broker-api-findings.md, A5 / C-5
   - NSE equity tradingsymbol is `<SYMBOL>-EQ` (series BE is `<SYMBOL>-BE`).
   - Index spots are `Instrument == "INDEX"` rows whose tradingsymbol is a display
     name: `Nifty 50` (26000), `Nifty Bank` (26009), `INDIAVIX` (26017).
-  - NFO tradingsymbols (`NIFTY29DEC26P21050`, `NIFTY27OCT26F`) are used as given;
-    Expiry is `DD-MON-YYYY`, Strike is in rupees (`-0.01` on futures), lot size is
-    `Lotsize`.
+  - NFO tradingsymbols are Flattrade's own shape (`NIFTY29DEC26P21050`,
+    `NIFTY27OCT26F`); BFO ones are spelt like Kite's. Expiry is `DD-MON-YYYY`, Strike
+    is in rupees (`-0.01` on futures), lot size is `Lotsize`.
+  - The system names every derivative the way Kite does (`kite_names`), so NFO / BFO
+    rows are translated both ways here and nothing above the adapter changes.
   - There is NO tick-size column: `Instrument.tick_size` is DEFAULT_TICK_SIZE, a
     placeholder. The true tick comes from `GetQuotes.ti` (task F3 rounds with it).
 
@@ -34,8 +36,8 @@ import csv
 import io
 import logging
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import date, datetime
 from typing import NamedTuple
 
 from src.brokers.base import Instrument
@@ -49,8 +51,14 @@ SCRIP_MASTER_BASE_URL = "https://flattrade.s3.ap-south-1.amazonaws.com/scripmast
 # complete.
 SCRIP_MASTER_FILES: dict[str, tuple[str, ...]] = {
     "NSE": ("NSE_Equity.csv",),
+    "BSE": ("BSE_Equity.csv",),  # shares and the SENSEX / BANKEX index rows
     "NFO": ("Nfo_Index_Derivatives.csv", "Nfo_Equity_Derivatives.csv"),
+    "BFO": ("Bfo_Index_Derivatives.csv", "Bfo_Equity_Derivatives.csv"),
 }
+DERIVATIVE_EXCHANGES: frozenset[str] = frozenset({"NFO", "BFO"})
+# Kite's one-character month in a weekly contract name: 1-9, then Oct, Nov, Dec.
+_WEEKLY_MONTH = "123456789OND"
+_EARLIEST_MONTHLY_DAY = 20
 
 # Placeholder only — the scrip master has no tick column (findings A5). Correct for
 # NFO options; NSE equities can have a smaller tick. Use GetQuotes `ti` for rounding.
@@ -153,6 +161,58 @@ def to_instrument(row: ScripRow) -> Instrument:
     )
 
 
+def _expiry_date(row: ScripRow) -> date | None:
+    try:
+        return datetime.strptime(row.expiry, "%d-%b-%Y").date()
+    except ValueError:
+        return None
+
+
+def kite_names(rows: Iterable[ScripRow]) -> dict[str, str]:
+    """{Flattrade tradingsymbol: Kite tradingsymbol} for futures and options rows.
+
+    Kite spells a monthly contract `NIFTY26DEC25950CE` and a weekly one
+    `NIFTY26D1525950CE`. The files carry no weekly/monthly flag: the monthly expiry of
+    an underlying is the day its future expires. For a month with no future listed it
+    is the latest expiry of that month, if that is the 20th or later: a monthly
+    contract is listed long before the weeklies of its month, and no monthly expiry
+    falls earlier than that even when holidays move it.
+    """
+    dated = [(r, d) for r in rows if (d := _expiry_date(r)) is not None]
+    futures: dict[tuple[str, int, int], date] = {
+        (r.symbol, d.year, d.month): d for r, d in dated if r.instrument.upper().startswith("FUT")
+    }
+    latest: dict[tuple[str, int, int], date] = {}
+    for r, d in dated:
+        key = (r.symbol, d.year, d.month)
+        latest[key] = max(d, latest.get(key, d))
+    names: dict[str, str] = {}
+    for row, expiry in dated:
+        kind = _instrument_type(row)
+        if kind not in ("CE", "PE", "FUT"):
+            continue
+        month = f"{row.symbol}{expiry:%y}{expiry:%b}".upper()
+        if kind == "FUT":
+            names[row.tradingsymbol] = f"{month}FUT"
+            continue
+        key = (row.symbol, expiry.year, expiry.month)
+        if key in futures:
+            is_monthly = expiry == futures[key]
+        else:
+            is_monthly = expiry == latest[key] and expiry.day >= _EARLIEST_MONTHLY_DAY
+        head = (
+            month
+            if is_monthly
+            else f"{row.symbol}{expiry:%y}{_WEEKLY_MONTH[expiry.month - 1]}{expiry:%d}"
+        ).upper()
+        try:
+            strike = f"{float(row.strike):.2f}".rstrip("0").rstrip(".")
+        except ValueError:
+            continue
+        names[row.tradingsymbol] = f"{head}{strike}{kind}"
+    return names
+
+
 def _squash(key: str) -> str:
     return key.upper().replace(" ", "")
 
@@ -173,6 +233,12 @@ def build_token_table(rows: Iterable[ScripRow], exchange: str) -> dict[str, tupl
     """{key: (token, exchange)} for one exchange, raw tradingsymbols plus aliases."""
     rows = [r for r in rows if r.exchange == exchange and r.token and r.tradingsymbol]
     table: dict[str, tuple[str, str]] = {r.tradingsymbol: (r.token, exchange) for r in rows}
+    if exchange in DERIVATIVE_EXCHANGES:
+        names = kite_names(rows)
+        for r in rows:
+            if r.tradingsymbol in names:
+                table.setdefault(names[r.tradingsymbol], (r.token, exchange))
+        return table
     if exchange != "NSE":
         return table
     for r in rows:
@@ -205,9 +271,9 @@ def lookup(table: dict[str, tuple[str, str]], bare: str) -> tuple[str, str] | No
 
 def _build_exchange(
     texts: list[str], exchange: str
-) -> tuple[dict[str, tuple[str, str]], dict[str, str], list[Instrument], int]:
+) -> tuple[dict[str, tuple[str, str]], dict[str, str], list[Instrument], int, dict[str, str]]:
     """Parse the files of one exchange -> (token table, {token: tsym}, instruments,
-    number of malformed rows skipped). A bad header raises ValueError (whole load
+    number of malformed rows skipped, {tsym: Kite name}). A bad header raises ValueError (whole load
     fails soft); a single malformed row (e.g. non-numeric Lotsize) is skipped so it
     can neither resolve nor break the load."""
     good: list[ScripRow] = []
@@ -225,7 +291,9 @@ def _build_exchange(
             good.append(r)
             instruments.setdefault(r.token, inst)
     tsyms = {tok: inst.symbol for tok, inst in instruments.items()}  # symbol == tsym here
-    return build_token_table(good, exchange), tsyms, list(instruments.values()), skipped
+    names = kite_names(good) if exchange in DERIVATIVE_EXCHANGES else {}
+    listed = [replace(i, symbol=names.get(i.symbol, i.symbol)) for i in instruments.values()]
+    return build_token_table(good, exchange), tsyms, listed, skipped, names
 
 
 async def default_fetch_text(url: str) -> str:
@@ -252,6 +320,7 @@ class FlattradeSymbols:
         self._tables: dict[str, dict[str, tuple[str, str]]] = {}
         self._tsym: dict[str, dict[str, str]] = {}  # exchange -> {token: tradingsymbol}
         self._instruments: dict[str, list[Instrument]] = {}
+        self._names: dict[str, dict[str, str]] = {}  # exchange -> {tsym: Kite name}
         self._locks: dict[str, asyncio.Lock] = {}
 
     def is_supported(self, exchange: str) -> bool:
@@ -276,7 +345,7 @@ class FlattradeSymbols:
             except Exception as exc:  # noqa: BLE001 — fail soft; resolve() fails loud later
                 _log.warning("flattrade_scrip_master_load_failed exchange=%s err=%s", exchange, exc)
                 return 0
-            table, tsyms, instruments, skipped = built
+            table, tsyms, instruments, skipped, names = built
             if skipped:
                 _log.warning(
                     "flattrade_scrip_rows_skipped exchange=%s skipped=%d reason=malformed_row",
@@ -286,10 +355,15 @@ class FlattradeSymbols:
             if not table:
                 _log.warning("flattrade_scrip_master_empty exchange=%s", exchange)
                 return 0
+            self._names[exchange] = names
             self._tsym[exchange] = tsyms
             self._instruments[exchange] = instruments
             self._tables[exchange] = table
             return len(table)
+
+    def canonical(self, exchange: str, tradingsymbol: str) -> str:
+        """The Kite name of a loaded derivative; anything else is returned unchanged."""
+        return self._names.get(exchange, {}).get(tradingsymbol, tradingsymbol)
 
     async def resolve(self, symbol: str, default_exchange: str = "NSE") -> Resolved:
         """Resolve a bare or `EXCH:`-prefixed symbol; KeyError when unknown."""

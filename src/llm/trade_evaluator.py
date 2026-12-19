@@ -74,6 +74,8 @@ def _build_prompt(sig: dict[str, Any]) -> str:
         lines.append(f"  stop_loss_pct: {sig.get('stop_loss_pct')}")
     if sig.get("target_pct") is not None:
         lines.append(f"  target_pct: {sig.get('target_pct')}")
+    if sig.get("exit_plan"):
+        lines.append(f"  exit_plan: {sig.get('exit_plan')}")
     if sig.get("max_loss") is not None:
         lines.append(f"  max_loss: {sig.get('max_loss')}")
     if sig.get("max_profit") is not None:

@@ -749,6 +749,10 @@ export interface SwingPositionRow {
   exitPrice: number | null;
   stopLoss: number | null;
   target: number | null;
+  /** Set for trail-only strategies: `target` is a spec placeholder that never fires. */
+  exitPlan: string | null;
+  /** Trail-only: daily close that lifts the trailed stop to entry (null if unknown). */
+  breakevenClose: number | null;
   entryTime: string;
   exitTime: string;
   paper: boolean;
@@ -756,6 +760,7 @@ export interface SwingPositionRow {
   dayChangePct: number | null;
   pnl: number | null;
   partialPnlBooked: number;
+  partialQtyBooked: number;
 }
 
 export interface ClosedPositionRow {
@@ -764,6 +769,15 @@ export interface ClosedPositionRow {
   quantity: number;
   entryPrice: number;
   exitPrice: number;
+  /** Qty-weighted average of every exit leg; equals exitPrice when no ledger legs exist. */
+  avgExitPrice: number;
+  exits: { qty: number; price: number }[];
+  /** Net of charges — ALREADY included in pnl. */
+  partialPnlBooked: number;
+  partialQtyBooked: number;
+  /** Total charges for the whole trade; null when not recorded. */
+  charges: number | null;
+  exitReason: string;
   pnl: number;
   strategy: string;
   entryAt: string;
@@ -1047,6 +1061,8 @@ export const useAdvancedStore = create<AdvancedStore>((set, get) => ({
         exitPrice: p.exitPrice != null ? Number(p.exitPrice) : null,
         stopLoss: p.stopLoss != null ? Number(p.stopLoss) : null,
         target: p.target != null ? Number(p.target) : null,
+        exitPlan: p.exitPlan ? String(p.exitPlan) : null,
+        breakevenClose: p.breakevenClose != null ? Number(p.breakevenClose) : null,
         entryTime: p.entryTime ?? '',
         exitTime: p.exitTime ?? '',
         paper: p.paper === true,
@@ -1054,6 +1070,7 @@ export const useAdvancedStore = create<AdvancedStore>((set, get) => ({
         dayChangePct: p.dayChangePct != null ? Number(p.dayChangePct) : null,
         pnl: p.pnl != null ? Number(p.pnl) : null,
         partialPnlBooked: Number(p.partialPnlBooked ?? 0),
+        partialQtyBooked: Number(p.partialQtyBooked ?? 0),
       }));
       set({ swingPositions: mappedSwing });
     }).catch(() => {});
@@ -1068,6 +1085,13 @@ export const useAdvancedStore = create<AdvancedStore>((set, get) => ({
         quantity: Number(c.quantity ?? 0),
         entryPrice: Number(c.entryPrice ?? 0),
         exitPrice: Number(c.exitPrice ?? 0),
+        avgExitPrice: Number(c.avgExitPrice ?? c.exitPrice ?? 0),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        exits: Array.isArray(c.exits) ? c.exits.map((e: any) => ({ qty: Number(e.qty), price: Number(e.price) })) : [],
+        partialPnlBooked: Number(c.partialPnlBooked ?? 0),
+        partialQtyBooked: Number(c.partialQtyBooked ?? 0),
+        charges: c.charges != null ? Number(c.charges) : null,
+        exitReason: c.exitReason ?? '',
         pnl: Number(c.pnl ?? 0),
         strategy: c.strategy ?? '',
         entryAt: c.entryAt ?? '',

@@ -76,6 +76,7 @@ async def test_refused_close_raises_so_the_leg_stays_open_and_is_retried() -> No
 async def test_unreadable_fill_completes_with_the_quote_marked_as_estimate() -> None:
     b = _live_broker()
     b.get_order_status = AsyncMock(side_effect=RuntimeError("timeout"))
+    b.cancel_order = AsyncMock(side_effect=RuntimeError("order already complete"))
     ex = _exec(b)
     leg = _leg()
     assert await ex.close_leg(leg, "POS") == 170.0

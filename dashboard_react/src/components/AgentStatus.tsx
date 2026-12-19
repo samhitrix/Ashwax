@@ -60,6 +60,7 @@ const API_BASE = '';
 /** One broker's connection card (same layout as the original single Kite card). A broker
  * with no credentials is shown as not configured, never as connected. */
 function BrokerHealthCard({ card }: { card: BrokerCard }) {
+  const funds = useTradingStore((s) => s.brokerFunds[card.broker]);
   const healthy = card.configured && card.rest_connected === true;
   const tone = healthy ? 'green' : card.configured ? 'red' : 'gray';
   return (
@@ -122,6 +123,19 @@ function BrokerHealthCard({ card }: { card: BrokerCard }) {
                   : 'Missing'}
           </span>
         </div>
+        {card.configured && funds && !funds.error &&
+          ([
+            ['Cash', funds.available_cash],
+            ['Collateral', funds.collateral],
+            ['Available margin', funds.net],
+          ] as const).map(([label, value]) => (
+            <div key={label} className="flex justify-between text-sm">
+              <span className="text-gray-400">{label}</span>
+              <span className="font-mono text-white">
+                {value === undefined ? '—' : `₹${value.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`}
+              </span>
+            </div>
+          ))}
         {card.configured && card.error && (
           <div className="text-xs text-red-400 truncate" title={card.error}>
             {card.error}
