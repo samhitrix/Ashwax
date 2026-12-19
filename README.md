@@ -119,12 +119,13 @@ to keep losses small, known in advance and survivable.
 |---|---|---|
 | **Paper (built-in)** | ✅ Default, fully supported | Simulated fills, stops, GTT-style OCO and costs, so no order ever reaches a broker. Live **market data comes from any one configured broker** (Kite, Angel One or Flattrade), see below. |
 | **Zerodha Kite Connect** | ✅ The reference broker and the only one run end to end (paid data plan; static IP for live orders) | Quotes, option chains, historical data, margins, orders, native GTT for swing stops, automated daily TOTP login. **Optional**: the system starts and runs paper trading without it, but options paper trading still needs Kite's option chain. |
-| **Flattrade** | 🟡 Built, partly verified | Login, account funds, instruments, quotes and candles were checked against the live API **read-only** and match Kite. **Order placement is switched off** (`live_orders_verified: false`) until a 1-lot live test and Flattrade's approval for automated trading. Data is REST-only (200 calls/min, no tick feed), so it sits last in the data-provider order. Login is a manual daily browser step. |
+| **Flattrade** | 🟡 Built, equity orders verified live | Login, funds, instruments, quotes and candles match Kite. Equity order flow (place, modify, cancel and a stop-loss that fired and filled) was checked with a real 1-share test, so `live_orders_verified` is `true` in `src/brokers/capability_matrix.json`. **Not yet checked live:** option orders, GTT-style backup orders (it has no native GTT, so stops use the manual SL/target fallback), partial-fill handling and exchange-resting stops. Data is REST-only (200 calls/min, no tick feed), so it sits last in the data-provider order. Login can run automatically each morning with a TOTP secret (`python -m src.brokers.flattrade_auth --setup` once, then `--auto`). |
 | **Angel One (SmartAPI)** | 🟡 Built, **not tested live** | Adapter, token refresh and equity market data are covered by unit tests only; no live call or order has been made through it. Index and options data and pre-trade margin are not supported yet. |
 | **Upstox** | 🔲 Planned | Not supported yet. See the [roadmap](#roadmap). |
+| **Kotak Neo** | 🔲 In development | Not part of this release: there is no Kotak adapter in this repository yet. |
 
-**Treat Flattrade and Angel One as experimental.** Do not route a live strategy to either
-until you have run the live-verification steps yourself.
+**Treat Flattrade and Angel One as experimental.** Flattrade has passed a live equity order test; Angel One has not been run live at all. Do not route a live strategy to either
+until you have run the live-verification steps yourself, including how its stops behave.
 
 Any single broker can run on its own: put only that broker's credentials in `.env` and keep it
 in `market_data.providers` (`config/global.json`). A broker with no credentials is skipped at
@@ -190,9 +191,9 @@ unproven until it clears the promotion bar in [Going live](INSTALL.md#14-before-
   trading is tested.
 - Docker (`docker compose up -d --build`) is a single paper-only image with the dashboard's
   dev server; see [INSTALL.md](INSTALL.md#docker).
-- Only Zerodha Kite Connect has been run end to end. Flattrade is verified read-only (orders
-  off) and Angel One is unit-tested only; neither has placed a live order. See
-  [Supported brokers](#supported-brokers).
+- Only Zerodha Kite Connect has been run end to end. Flattrade has passed a live equity order
+  test but not options, GTT-style backups or partial fills; Angel One is unit-tested only and has
+  placed no live order. See [Supported brokers](#supported-brokers).
 - Option stop-losses are enforced by the system, not by resting broker-side orders.
 - Paper stop-loss fills include modelled slippage (gap, spread and impact), but real fills can
   still be worse, so paper P&L on option-selling strategies overstates what live would give.
@@ -205,7 +206,7 @@ Plans, not promises — none of this is in the current release. The order follow
 anything that protects capital comes before anything that adds trades.
 
 ### Phase 1 — paper-first lab *(this release)*
-Risk core, paper and live execution paths, seven options and equity strategies running in paper,
+Risk core, paper and live execution paths, thirteen enabled options and equity strategies running in paper,
 LLM review, learning engine, 17-tab dashboard, Docker one-command setup.
 
 ### Phase 2 — safe to run live
@@ -219,11 +220,13 @@ LLM review, learning engine, 17-tab dashboard, Docker one-command setup.
   Kite-optional startup, per-broker sign-in, per-strategy order routing, per-broker risk and
   reconciliation, per-broker dashboard cards. Still open: the options chain and previous-close
   data (breadth, sectors) still need Kite.
-- **More brokers: Flattrade and Angel One — adapters built, live verification pending.**
-  Flattrade: read-only checks pass; next are a 1-lot live order test and the exchange approval
-  for automated trading, then switching `live_orders_verified` on. Angel One: needs its first
-  live data and order checks, index/options data and pre-trade margin verification. Neither is
-  listed as supported until it has passed those runs, including how its stops behave.
+- **More brokers: Flattrade and Angel One — adapters built, live verification partly done.**
+  Flattrade: equity orders and a stop-loss fill passed a live test; still to verify live are
+  option orders, the manual SL/target fallback for GTT-style backups, partial fills and
+  exchange-resting stops. Angel One: needs its first live data and order checks, index/options
+  data and pre-trade margin verification. Neither is listed as fully supported until it has
+  passed those runs, including how its stops behave. Kotak Neo is in development and not part
+  of this release.
 - **Production-grade containers.** Separate API, orchestrator and dashboard containers, a built
   (not dev-server) dashboard, and a tested live-broker login path.
 - **Automatic Kite session refresh in Docker** without pasting a daily token.
@@ -277,7 +280,7 @@ Sample data throughout. Open `http://localhost:5173` after starting the system.
 | **Learning** | Strategy health tiers, win / loss attribution, LLM calibration, detected patterns. |
 | **Agent Status** | Processes, database, broker and LLM connection health. |
 | **System Health** | LLM provider chains, gap risk, edge decay, cost erosion. |
-| **Self-Healing+** | Reconciliation runs and automatic repairs. |
+| **Watcher** | A separate read-only process that checks orders, money, live loops, candles and logs, raises alerts and shows what it covers. It never places, changes or cancels an order; its optional fix mode is off by default. |
 | **Configuration** | Live editor for every `config/*.json` file. |
 | **Alerts** | Breaches and system alerts. |
 | **Trades & P&L** | After-cost P&L by segment, weekly bars, cost-erosion gate. |
@@ -431,6 +434,7 @@ baseline that a unit test checks.
 | Market data, regime, breadth | `src/market_data/`, `src/market/` |
 | News pipeline | `src/news/` |
 | Supervisor / learning | `src/supervisor/`, `src/learning/` |
+| Watcher (read-only health checks, `python -m src.watcher`) | `src/watcher/`, `config/watcher.json` |
 | Dashboard API / UI | `src/api/`, `dashboard_react/` |
 | Config (single source of truth) | `config/*.json` |
 | DB schema (auto-applied) | `migrations/*.sql` |

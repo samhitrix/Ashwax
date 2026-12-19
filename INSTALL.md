@@ -106,8 +106,9 @@ live prices and history from a broker. **You need credentials for at least one o
 Angel One or Flattrade**; the system refuses to start only when no data provider is usable.
 **Kite is optional**, but it is the only broker run end to end and the only one that supplies
 option chains and previous-close data, so options paper trading and the market-breadth and
-sector panels need it. Flattrade is verified read-only (orders are switched off) and Angel One
-is unit-tested only, so treat both as experimental. Which broker serves data is set in
+sector panels need it. Flattrade has passed a live equity order test (options, GTT-style
+backups and partial fills are not yet verified live; log in with `python -m src.brokers.flattrade_auth --setup`
+once, then `--auto`) and Angel One is unit-tested only, so treat both as experimental. Which broker serves data is set in
 `config/global.json` under `market_data.providers`; a broker with no credentials in `.env` is
 skipped at startup. The rest of this section covers Kite Connect, the reference broker.
 
