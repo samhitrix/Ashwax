@@ -133,9 +133,19 @@ Prices and terms change; confirm on Zerodha's
 4. Open **My Apps → Create New App** and fill in:
    - **App name:** anything, for example `AshwaX`
    - **Zerodha client ID:** your own ID — a wrong one gives "User not enabled for the app"
-   - **Redirect URL:** `http://127.0.0.1:8000` works (Zerodha's own localhost example). The URL
-     is only used to receive the one-time login token.
-   - **Postback URL:** leave empty.
+   - **Redirect URL:** `http://127.0.0.1:8000` (copy it exactly). See the box below.
+   - **Postback URL:** leave it **empty**. See the box below.
+
+   > **What goes in the two URL fields**
+   >
+   > | Field | Enter | Why |
+   > |---|---|---|
+   > | Redirect URL | `http://127.0.0.1:8000` | After you log in, Zerodha sends the one-time `request_token` to this address. AshwaX only reads the token out of that URL, so it must be a local address (`127.0.0.1` or `localhost`) and nothing has to be listening on that port. In a manual login the browser may then say "this site can't be reached"; that is expected, and the token is in the address bar. |
+   > | Postback URL | *(leave empty)* | Zerodha uses it to push order updates to a public HTTPS address. AshwaX does not use it: order status comes from polling the broker. |
+   >
+   > A wrong **Zerodha client ID** gives "User not enabled for the app". If you change the Redirect
+   > URL later, edit the app on developers.kite.trade; no change to `.env` is needed.
+
 5. After creating it you get an **API key** and an **API secret**. Keep the secret private.
 6. Turn on TOTP two-factor login for your Zerodha account if you want automated daily login (see
    Zerodha's support pages), and keep the secret key shown when you set it up.
