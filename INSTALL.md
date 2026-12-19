@@ -266,20 +266,87 @@ idle until it finishes.
 
 ## 11. Run as a Windows service (optional)
 
-To keep AshwaX running across reboots, run this from an **Administrator** PowerShell:
+You do not need this to try AshwaX: `python launcher.py` runs everything. Use the service only to
+keep AshwaX running across reboots. **First make sure `python launcher.py` works in a normal
+terminal**, then set up the service.
+
+### 11.1 Before you run the setup script
+
+The script `ops/service_setup.ps1` makes three assumptions. Check them first:
+
+1. **NSSM is installed**, or Chocolatey is (the script tries `choco install nssm`, and stops with
+   "choco is not recognized" if neither exists). Either install Chocolatey from
+   <https://chocolatey.org/install>, or download `nssm.exe` from <https://nssm.cc>, copy the
+   64-bit `nssm.exe` into `C:\Windows\System32`, and check `nssm version`.
+2. **Python is at `C:\Python313\python.exe`.** That path is set on the `$PythonExe` line near the
+   top of the script. Find yours with `python -c "import sys; print(sys.executable)"` and edit
+   the script (a typical all-users install is `C:\Program Files\Python313\python.exe`).
+3. **You run it from an Administrator PowerShell** (Start, type `powershell`, right-click,
+   Run as administrator). Starting, stopping and restarting a service needs this too: without
+   it `nssm restart` says "Can't open service! OpenService(): Access is denied".
+
+### 11.2 Install the packages for the service's Python (the usual cause of failures)
+
+The service runs as the built-in **LocalSystem** account, not as you. It sees only packages
+installed **machine-wide** (in `C:\Program Files\Python313\Lib\site-packages`), never the ones
+`pip` put in your own user folder (`%APPDATA%\Python\...`). If a package is only in your user
+folder, `launcher.py` works in your terminal but the service stops with
+`ModuleNotFoundError: No module named '...'`.
+
+In the **Administrator** PowerShell, using the same Python the service uses:
+
+```powershell
+& "C:\Program Files\Python313\python.exe" -m pip install -r requirements.txt
+& "C:\Program Files\Python313\python.exe" -s -c "import httpx, asyncpg, pandas; print('ok')"
+```
+
+The `-s` flag makes Python ignore your user folder, which is how the service sees things. It must
+print `ok`. If it says `No module named 'x'` even though `pip` says "Requirement already
+satisfied", the package is only in your user folder. Force a machine-wide copy:
+
+```powershell
+& "C:\Program Files\Python313\python.exe" -m pip install --ignore-installed --no-deps x
+```
+
+If you use automatic Kite login (`[autologin]`), its browser must also be where the service can
+find it, because Playwright downloads it into your user folder by default:
+
+```powershell
+setx PLAYWRIGHT_BROWSERS_PATH "C:\ms-playwright" /M
+$env:PLAYWRIGHT_BROWSERS_PATH = "C:\ms-playwright"
+& "C:\Program Files\Python313\python.exe" -m playwright install chromium
+```
+
+The service also needs the same variable after the service is registered:
+`nssm set AshwaX AppEnvironmentExtra PLAYWRIGHT_BROWSERS_PATH=C:\ms-playwright`.
+
+Stored broker credentials (`python -m src.brokers.kite_auth --setup`) are machine-wide, so the
+service account can read them without extra steps. The dashboard needs `npm install` done once
+(section 9); the service's working folder is the project folder, so it finds `.env` there.
+
+An alternative that avoids all of the above is to run the service as **your own Windows
+account**: `services.msc`, open **AshwaX**, **Log On** tab, **This account**. Then it sees the
+packages and the browser in your user folder.
+
+### 11.3 Register and manage the service
 
 ```powershell
 .\ops\service_setup.ps1
 ```
 
-This registers `launcher.py` as the `AshwaX` service through NSSM, installing NSSM via
-Chocolatey if needed. The service starts on boot and is deliberately **not** auto-restarted after
-a crash, so a failure waits for a person to look at it instead of looping unattended.
+This registers `launcher.py` as the `AshwaX` service through NSSM. The service starts on boot and
+is deliberately **not** auto-restarted after a crash, so a failure waits for a person to look at
+it instead of looping unattended.
 
 ```powershell
-Restart-Service AshwaX      # or: nssm restart AshwaX
+nssm status AshwaX
+Restart-Service AshwaX      # or: nssm restart AshwaX   (Administrator shell)
 Stop-Service AshwaX
+Get-Content logs\service_stderr.log -Tail 40    # the real error is here when it will not start
 ```
+
+When you check a restart, look at the timestamps in the log: if the last lines are old, the
+restart did not happen (usually because the shell is not elevated).
 
 ## 12. Verify the install
 
@@ -304,6 +371,9 @@ Then open <http://localhost:5173> and check:
 | No signals all day | Expected at first: market history is still backfilling, or regime/breadth gates are correctly blocking entries. Check the scan log lines. |
 | Every trade rejected at **G9** | No LLM provider answered. Add at least one key (§7) and check the provider chain in `config/global.json`. |
 | `kite_login_failed ... Executable doesn't exist ... chrome-headless-shell` | The Playwright package is installed but its browser was never downloaded. Run `python -m playwright install chromium` (use `python -m`: a plain `playwright` command is often "not recognized" because pip's scripts folder is not on PATH). Then restart `launcher.py`. |
+| `launcher.py` works in a terminal, but the **service** stops with `ModuleNotFoundError` | The service runs as LocalSystem and cannot see packages installed in your user folder. Install them machine-wide as Administrator and check with `python -s -c "import x"`; see §11.2. |
+| `nssm restart AshwaX`: `Can't open service! OpenService(): Access is denied` | The PowerShell window is not running as Administrator. Open it with Run as administrator (§11.1). |
+| `service_setup.ps1`: `choco is not recognized` | NSSM is missing and so is Chocolatey. Install either one first (§11.1). |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |
