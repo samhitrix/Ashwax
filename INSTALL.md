@@ -65,7 +65,7 @@ pip install -e ".[redis]"          # Redis-backed news dedup / chain cache
 pip install -e ".[anthropic]"      # Claude as an LLM provider
 pip install -e ".[fundamentals]"   # yfinance fundamentals snapshot
 pip install -e ".[autologin]"      # Playwright for automated Kite login
-playwright install chromium        # only if you installed [autologin]
+python -m playwright install chromium   # only if you installed [autologin]; downloads the browser
 ```
 
 ## 4. PostgreSQL
@@ -303,6 +303,7 @@ Then open <http://localhost:5173> and check:
 | Port 3000 or 5173 already in use | Another copy is running. `launcher.py` sweeps stale processes on start; close any old terminal that still has it open. |
 | No signals all day | Expected at first: market history is still backfilling, or regime/breadth gates are correctly blocking entries. Check the scan log lines. |
 | Every trade rejected at **G9** | No LLM provider answered. Add at least one key (§7) and check the provider chain in `config/global.json`. |
+| `kite_login_failed ... Executable doesn't exist ... chrome-headless-shell` | The Playwright package is installed but its browser was never downloaded. Run `python -m playwright install chromium` (use `python -m`: a plain `playwright` command is often "not recognized" because pip's scripts folder is not on PATH). Then restart `launcher.py`. |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |
 
