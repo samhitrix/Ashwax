@@ -272,18 +272,21 @@ terminal**, then set up the service.
 
 ### 11.1 Before you run the setup script
 
-The script `ops/service_setup.ps1` makes three assumptions. Check them first:
+Run it from an **Administrator** PowerShell (Start, type `powershell`, right-click, Run as
+administrator). Starting, stopping and restarting a service needs this too: without it
+`nssm restart` says "Can't open service! OpenService(): Access is denied".
 
-1. **NSSM is installed**, or Chocolatey is (the script tries `choco install nssm`, and stops with
-   "choco is not recognized" if neither exists). Either install Chocolatey from
-   <https://chocolatey.org/install>, or download `nssm.exe` from <https://nssm.cc>, copy the
-   64-bit `nssm.exe` into `C:\Windows\System32`, and check `nssm version`.
-2. **Python is at `C:\Python313\python.exe`.** That path is set on the `$PythonExe` line near the
-   top of the script. Find yours with `python -c "import sys; print(sys.executable)"` and edit
-   the script (a typical all-users install is `C:\Program Files\Python313\python.exe`).
-3. **You run it from an Administrator PowerShell** (Start, type `powershell`, right-click,
-   Run as administrator). Starting, stopping and restarting a service needs this too: without
-   it `nssm restart` says "Can't open service! OpenService(): Access is denied".
+The script `ops/service_setup.ps1` then checks the rest and tells you what is missing:
+
+1. **Python.** It uses the `python` found on PATH (never the Microsoft Store stub). To choose
+   another one, pass it: `.\ops\service_setup.ps1 -PythonExe "C:\Program Files\Python313\python.exe"`.
+   Find yours with `python -c "import sys; print(sys.executable)"`.
+2. **NSSM.** If `nssm` is missing it installs it with Chocolatey. If Chocolatey is missing too, it
+   stops with instructions: install Chocolatey from <https://chocolatey.org/install>, or
+   download `nssm.exe` from <https://nssm.cc> and copy the 64-bit `nssm.exe` into
+   `C:\Windows\System32`, then open a **new** Administrator PowerShell and run it again.
+3. **Packages.** It tries to import the main packages the way the service will (ignoring your
+   user folder) and prints a warning with the exact fix if that fails; see 11.2.
 
 ### 11.2 Install the packages for the service's Python (the usual cause of failures)
 
@@ -373,7 +376,7 @@ Then open <http://localhost:5173> and check:
 | `kite_login_failed ... Executable doesn't exist ... chrome-headless-shell` | The Playwright package is installed but its browser was never downloaded. Run `python -m playwright install chromium` (use `python -m`: a plain `playwright` command is often "not recognized" because pip's scripts folder is not on PATH). Then restart `launcher.py`. |
 | `launcher.py` works in a terminal, but the **service** stops with `ModuleNotFoundError` | The service runs as LocalSystem and cannot see packages installed in your user folder. Install them machine-wide as Administrator and check with `python -s -c "import x"`; see §11.2. |
 | `nssm restart AshwaX`: `Can't open service! OpenService(): Access is denied` | The PowerShell window is not running as Administrator. Open it with Run as administrator (§11.1). |
-| `service_setup.ps1`: `choco is not recognized` | NSSM is missing and so is Chocolatey. Install either one first (§11.1). |
+| `service_setup.ps1`: `NSSM is not installed and Chocolatey is not available` | Install NSSM (or Chocolatey) as described in §11.1, open a new Administrator PowerShell, run the script again. |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |

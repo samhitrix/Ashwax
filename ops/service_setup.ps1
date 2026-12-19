@@ -25,21 +25,60 @@
 
 #Requires -RunAsAdministrator
 
+param(
+    # Full path to the python.exe the service should run. Default: the python found on PATH.
+    [string]$PythonExe = ""
+)
+
 $ErrorActionPreference = "Stop"
 
 $ServiceName = "AshwaX"
 $ProjectRoot = (Resolve-Path "$PSScriptRoot\..").Path
-$PythonExe   = "C:\Python313\python.exe"
 $LauncherArg = "launcher.py"
 $LogDir      = Join-Path $ProjectRoot "logs"
 
-if (-not (Test-Path $PythonExe)) {
-    throw "Python not found at $PythonExe - update the `$PythonExe variable in this script."
+if (-not $PythonExe) {
+    # Use the python on PATH, but not the Microsoft Store stub (WindowsApps), which cannot run a service.
+    $found = Get-Command python -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and $_.Source -notlike "*\WindowsApps\*" } |
+        Select-Object -First 1
+    if ($found) { $PythonExe = $found.Source }
+    elseif (Test-Path "C:\Python313\python.exe") { $PythonExe = "C:\Python313\python.exe" }
+}
+if (-not $PythonExe -or -not (Test-Path $PythonExe)) {
+    throw "Python not found. Run:  .\ops\service_setup.ps1 -PythonExe `"C:\Program Files\Python313\python.exe`"  (use your own path; find it with: python -c `"import sys; print(sys.executable)`")."
+}
+Write-Host "Using Python: $PythonExe"
+
+# The service runs as LocalSystem, which cannot see packages installed in a user's own folder.
+# -s makes Python ignore that folder, which is how the service sees things.
+# Windows PowerShell 5.1 turns a native command's stderr into a terminating error under "Stop", so relax it here.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& $PythonExe -s -c "import asyncpg, pandas, fastapi, dotenv, httpx" 2>&1 | Out-Null
+$importsOk = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEap
+if (-not $importsOk) {
+    Write-Warning ("The service's Python cannot import the required packages when user-installed packages are ignored. " +
+        "Install them machine-wide from this Administrator shell, then re-run:`n" +
+        "  & `"$PythonExe`" -m pip install -r `"$ProjectRoot\requirements.txt`"`n" +
+        "If pip says 'already satisfied' but this warning stays, force a machine-wide copy of the package named in the error:`n" +
+        "  & `"$PythonExe`" -m pip install --ignore-installed --no-deps <package>`n" +
+        "Or run the service under your own Windows account instead (services.msc > AshwaX > Log On). See INSTALL.md section 11.")
 }
 
 if (-not (Get-Command nssm -ErrorAction SilentlyContinue)) {
-    Write-Host "Installing NSSM via Chocolatey..."
-    choco install nssm -y
+    if (Get-Command choco -ErrorAction SilentlyContinue) {
+        Write-Host "Installing NSSM via Chocolatey..."
+        choco install nssm -y
+    } else {
+        throw ("NSSM is not installed and Chocolatey is not available. Either install Chocolatey (https://chocolatey.org/install) " +
+            "or download nssm.exe from https://nssm.cc and copy the 64-bit nssm.exe into C:\Windows\System32, " +
+            "open a NEW Administrator PowerShell, then run this script again.")
+    }
+    if (-not (Get-Command nssm -ErrorAction SilentlyContinue)) {
+        throw "NSSM was installed but is not on PATH in this window. Open a NEW Administrator PowerShell and run this script again."
+    }
 }
 
 if (-not (Test-Path $LogDir)) {
