@@ -24,6 +24,7 @@ pycryptodome>=3.23
 pyotp>=2.9
 keyring>=24
 google-genai>=1.0
+httpx>=0.27            # NSE holiday list sync (src/market/holiday_sync.py)
 
 # Optional (features degrade gracefully without them):
 # redis>=5            # news dedup + options chain cache (falls back to in-memory)

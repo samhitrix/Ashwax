@@ -35,6 +35,7 @@ dependencies = [
   "pyotp>=2.9",  # Kite / Angel One TOTP login
   "keyring>=24",  # Kite / Angel One credentials (Windows Credential Manager / OS keyring)
   "google-genai>=1.0",  # primary LLM provider (Gemini)
+  "httpx>=0.27",  # NSE holiday list sync
 ]
 
 [project.optional-dependencies]
