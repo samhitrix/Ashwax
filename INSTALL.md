@@ -305,6 +305,7 @@ Then open <http://localhost:5173> and check:
 | Every trade rejected at **G9** | No LLM provider answered. Add at least one key (§7) and check the provider chain in `config/global.json`. |
 | `kite_login_failed ... Executable doesn't exist ... chrome-headless-shell` | The Playwright package is installed but its browser was never downloaded. Run `python -m playwright install chromium` (use `python -m`: a plain `playwright` command is often "not recognized" because pip's scripts folder is not on PATH). Then restart `launcher.py`. |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
+| `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |
 
 Logs are written to `logs/` as pipe-delimited lines (`timestamp | level | module | message`).
