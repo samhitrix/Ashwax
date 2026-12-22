@@ -503,14 +503,9 @@ def _dump_stack(pid: int, log: _AshwaxAdapter) -> None:
         log.warning("hang_stack_dump_failed", extra={"ctx": {"error": str(exc)}})
 
 
-def _push_alert(text: str, log: _AshwaxAdapter) -> bool:
-    """Push `text` to the operator's Telegram from the LAUNCHER process. The launcher is the
-    only component that still works when the orchestrator is frozen, so it must be able to
-    raise the alarm itself: on 2026-09-24 the orchestrator was killed ~30 times and only
-    launcher.log knew. Never raises; a failed or unconfigured push is logged, not silent."""
-    import json as _json
-    import urllib.request
-
+def _telegram_creds() -> tuple[str, str]:
+    """(bot token, chat id) from the environment, else a read-only look at .env; ("", "") when
+    either is missing."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not (token and chat):
@@ -522,6 +517,18 @@ def _push_alert(text: str, log: _AshwaxAdapter) -> bool:
             chat = chat or str(vals.get("TELEGRAM_CHAT_ID") or "").strip()
         except Exception:  # noqa: BLE001
             pass
+    return token, chat
+
+
+def _push_alert(text: str, log: _AshwaxAdapter) -> bool:
+    """Push `text` to the operator's Telegram from the LAUNCHER process. The launcher is the
+    only component that still works when the orchestrator is frozen, so it must be able to
+    raise the alarm itself: on 2026-09-24 the orchestrator was killed ~30 times and only
+    launcher.log knew. Never raises; a failed or unconfigured push is logged, not silent."""
+    import json as _json
+    import urllib.request
+
+    token, chat = _telegram_creds()
     if not (token and chat):
         log.warning("alert_push_unconfigured", extra={"ctx": {"detail": "no telegram creds"}})
         return False
@@ -628,6 +635,58 @@ def _push_alert_async(text: str, log: _AshwaxAdapter) -> threading.Thread | None
         with contextlib.suppress(Exception):
             log.warning("watcher_alert_thread_failed", extra={"ctx": {"error": repr(exc)[:160]}})
         return None
+
+
+_RESUME_PUSH_TRIES = 40  # x 15 s = 10 min for the network to come back after a wake
+_RESUME_PUSH_DELAY_S = 15.0
+
+
+def _push_alert_retry(
+    text: str,
+    log: _AshwaxAdapter,
+    tries: int = _RESUME_PUSH_TRIES,
+    delay_s: float = _RESUME_PUSH_DELAY_S,
+    sleep: Any = time.sleep,
+) -> bool:
+    """_push_alert, retried until it gets through. A PC that just woke has no DNS for a while
+    (the first alert after a long sleep died on getaddrinfo), so one attempt loses
+    the message. Gives up at once when Telegram is not configured. Never raises."""
+    for attempt in range(tries):
+        if not all(_telegram_creds()):
+            return _push_alert(text, log)  # logs alert_push_unconfigured once
+        if _push_alert(text, log):
+            return True
+        if attempt < tries - 1:
+            sleep(delay_s)
+    return False
+
+
+def _handle_resume(gap_s: float, log: _AshwaxAdapter) -> None:
+    """The launcher's loop was frozen for `gap_s` wall-clock seconds: the PC slept. Log it,
+    record the event for the Alerts tab, and tell Telegram (retrying until the network is up).
+    Never raises, never blocks the watchdog loop (the push runs on a daemon thread)."""
+    try:
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+
+        from src.infrastructure import sleep_guard
+
+        end = datetime.now(ZoneInfo("Asia/Kolkata"))
+        start = end - timedelta(seconds=gap_s)
+        market_min = sleep_guard.market_minutes_missed(start, end)
+        log.error(
+            "system_resume_detected",
+            extra={"ctx": {"asleep_s": round(gap_s), "market_minutes_missed": market_min}},
+        )
+        sleep_guard.write_resume_event(ROOT / "logs", start, end, market_min)
+        threading.Thread(
+            target=_push_alert_retry,
+            args=(sleep_guard.resume_message(start, end, market_min), log),
+            daemon=True,
+        ).start()
+    except Exception as exc:  # noqa: BLE001
+        with contextlib.suppress(Exception):
+            log.warning("system_resume_handling_failed", extra={"ctx": {"error": repr(exc)[:160]}})
 
 
 class _WatcherSupervisor:
@@ -757,6 +816,15 @@ def main() -> None:
 
     log.info("ashwax_starting", extra={"ctx": {"version": "3.0"}})
 
+    # An idle Windows PC suspends every process at once (hours-long heartbeat holes, missed
+    # entry windows). Ask Windows not to; lid-close / manual Sleep need powercfg (INSTALL 11.4).
+    from src.infrastructure import sleep_guard
+
+    if sleep_guard.keep_system_awake() is not None:
+        log.info("keep_awake_on")
+    elif sys.platform == "win32":
+        log.warning("keep_awake_unavailable", extra={"ctx": {"detail": "see INSTALL.md 11.4"}})
+
     # Reap any leftover API/orchestrator processes from a prior unclean run so they
     # don't keep api.log open (Windows rotation lock) or hold port 3000.
     _kill_stale_processes(log)
@@ -829,8 +897,17 @@ def main() -> None:
         orch_started = time.monotonic()
         restarts: list[float] = []
         next_watchdog = time.monotonic() + _WATCHDOG_POLL_S
+        prev_wall = time.time()
+        last_resume_mono = -1e9
         while True:
             time.sleep(2)
+            # A wall-clock jump across a 2 s sleep means the PC was suspended: say so, because
+            # the heartbeat watchdog below will otherwise report it as an orchestrator "hang".
+            gap = sleep_guard.resume_gap_s(prev_wall, time.time())
+            prev_wall = time.time()
+            if gap is not None:
+                last_resume_mono = time.monotonic()
+                _handle_resume(gap, log)
             watcher.poll(time.monotonic())  # never raises, never blocks
             if orch.poll() is None and time.monotonic() >= next_watchdog:
                 next_watchdog = time.monotonic() + _WATCHDOG_POLL_S
@@ -856,12 +933,14 @@ def main() -> None:
                         extra={"ctx": {"pid": orch.pid, "heartbeat_age_s": age}},
                     )
                     _dump_stack(orch.pid, log)
-                    _push_alert(
-                        f"ASHWAX: orchestrator FROZE (no heartbeat {age:.0f}s) and was killed + "
-                        f"restarted ({len(restarts)} in the last {_RESTART_WINDOW_S / 60:.0f} min). "
-                        "Stack dump in logs/hang_dump_*.txt.",
-                        log,
-                    )
+                    # Right after a resume the stale heartbeat is the sleep, already reported.
+                    if time.monotonic() - last_resume_mono > 300:
+                        _push_alert(
+                            f"ASHWAX: orchestrator FROZE (no heartbeat {age:.0f}s) and was killed + "
+                            f"restarted ({len(restarts)} in the last {_RESTART_WINDOW_S / 60:.0f} min). "
+                            "Stack dump in logs/hang_dump_*.txt.",
+                            log,
+                        )
                     procs.remove(orch)  # intentional kill must not trip core_process_down
                     orch.kill()
                     orch.wait(timeout=10)

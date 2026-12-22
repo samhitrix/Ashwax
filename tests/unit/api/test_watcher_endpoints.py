@@ -313,7 +313,7 @@ async def test_status_finding_run_is_green_only_when_an_active_mute_accounts_for
     pool = _Pool(check_rows=_finding_rows(), muted=muted)
     _use(monkeypatch, pool)
     seg = (await server.get_watcher_status())["segments"]
-    assert seg["Logs"] == {"status": expected, "open": 0, "checks": 5}
+    assert seg["Logs"] == {"status": expected, "open": 0, "checks": 6}
     sql = next(s for s, _ in pool.calls if "NOT_A_BUG" in s)
     assert "source = 'watcher'" in sql
 

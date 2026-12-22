@@ -70,7 +70,7 @@ def test_all_fresh_ok_makes_every_segment_ok() -> None:
     out = segment_summary(FRESH_OK, [], REGISTERED)
     assert list(out) == list(SEGMENTS)
     assert all(v["status"] == "OK" and v["open"] == 0 and v["checks"] >= 1 for v in out.values())
-    assert out["Logs"]["checks"] == 5 and out["System"]["checks"] == 5
+    assert out["Logs"]["checks"] == 6 and out["System"]["checks"] == 5
 
 
 def test_p1_in_intraday_makes_only_intraday_action() -> None:
@@ -147,14 +147,14 @@ def _finding_run(check: str, findings: int | None, open_=(), muted=()) -> dict:
 
 def test_finding_run_with_an_active_mute_is_ok() -> None:
     out = _finding_run("logs.error_burst", 1, muted=[{"invariant_id": "logs.error_burst"}])
-    assert out["Logs"] == {"status": "OK", "open": 0, "checks": 5}
+    assert out["Logs"] == {"status": "OK", "open": 0, "checks": 6}
 
 
 @pytest.mark.parametrize("findings", [1, 0, None])
 def test_finding_run_with_no_incident_rows_is_not_ok(findings) -> None:
     # The incident insert failed, or the user resolved it while the fault is still there.
     out = _finding_run("logs.error_burst", findings)
-    assert out["Logs"] == {"status": "FINDING", "open": 0, "checks": 5}
+    assert out["Logs"] == {"status": "FINDING", "open": 0, "checks": 6}
 
 
 def test_mute_of_another_check_does_not_account_for_this_one() -> None:

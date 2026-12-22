@@ -17,6 +17,7 @@ MARKET_HOURS_ONLY: frozenset[str] = frozenset(
         "money.recon_stale_or_gaps",
         "live.candles_stale",
         "logs.broker_auth",
+        "logs.strategy_blocked",
     }
 )
 
@@ -41,6 +42,7 @@ CHECK_SEGMENTS: dict[str, tuple[str, ...]] = {
     "logs.repeat_exception": ("Logs",),
     "logs.new_exception": ("Logs",),
     "logs.broker_auth": ("Logs",),
+    "logs.strategy_blocked": ("Logs",),
     "logs.telegram_parse": ("Logs",),
 }
 

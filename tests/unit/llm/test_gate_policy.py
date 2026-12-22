@@ -9,7 +9,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from src.llm.gate_policy import GatePolicyError, load_gate_policy, parse_gate_policy
+from src.llm.gate_policy import (
+    GatePolicyError,
+    blocked_without_llm_in_registry,
+    load_gate_policy,
+    parse_gate_policy,
+    strategies_blocked_without_llm,
+)
 from src.llm.trade_evaluator import evaluate_trade_gated
 
 
@@ -45,6 +51,23 @@ def test_shipped_registry_gates_both_llm_strategies() -> None:
     assert all(
         "llm_gate_required" in e or e.get("llm_originated") for e in raw["strategies"]
     ), "every registry entry must state its LLM gate policy explicitly"
+
+
+def test_blocked_without_llm_lists_only_enabled_gated_strategies() -> None:
+    entries = [
+        {"name": "gated", "llm_gate_required": True},
+        {"name": "default_is_gated"},
+        {"name": "free", "llm_gate_required": False},
+        {"name": "off", "llm_gate_required": True, "enabled": False},
+        {"name": "agent", "llm_originated": True},
+    ]
+    assert strategies_blocked_without_llm(entries) == ["agent", "default_is_gated", "gated"]
+
+
+def test_shipped_registry_blocked_list_is_not_empty_and_excludes_ungated() -> None:
+    blocked = blocked_without_llm_in_registry()
+    required, _ = load_gate_policy()
+    assert blocked and all(required[n] for n in blocked)
 
 
 class _SlowThenGood:

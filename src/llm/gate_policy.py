@@ -45,6 +45,23 @@ def parse_gate_policy(entries: list[dict[str, Any]]) -> tuple[dict[str, bool], s
     return required, originated
 
 
+def strategies_blocked_without_llm(entries: list[dict[str, Any]]) -> list[str]:
+    """Enabled strategies that cannot trade while no LLM provider answers: gate required, or
+    LLM-originated (those are always gated). Sorted, for a stable log line and alert."""
+    required, originated = parse_gate_policy(entries)
+    return sorted(
+        str(e["name"])
+        for e in entries
+        if e.get("name") and e.get("enabled", True) and (required.get(e["name"]) or e["name"] in originated)
+    )
+
+
+def blocked_without_llm_in_registry(path: Path | None = None) -> list[str]:
+    """strategies_blocked_without_llm for the shipped (or given) strategies registry."""
+    raw = json.loads((path or _REGISTRY).read_text(encoding="utf-8"))
+    return strategies_blocked_without_llm(list(raw.get("strategies", [])))
+
+
 def load_gate_policy(path: Path | None = None) -> tuple[dict[str, bool], set[str]]:
     raw = json.loads((path or _REGISTRY).read_text(encoding="utf-8"))
     return parse_gate_policy(list(raw.get("strategies", [])))

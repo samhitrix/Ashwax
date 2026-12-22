@@ -14960,6 +14960,51 @@ async def _crm_loop(
             )
 
 
+def _announce_boot_faults(operator_alerts: Any) -> None:
+    """Two boot-time facts the operator must hear, not dig out of a log. Never raises.
+
+    1. The PC was suspended just before this start (the launcher recorded it and has already
+       sent Telegram, so the Alerts tab only: push=False).
+    2. No LLM provider answers, so every G9-gated and LLM-originated strategy is blocked by
+       design; name them. Telegram + Alerts tab, once per 4 h.
+    """
+    try:
+        from src.infrastructure import sleep_guard
+
+        msg = sleep_guard.read_recent_resume_event(_BASE / "logs")
+        if msg:
+            operator_alerts.raise_alert(
+                msg,
+                source="system_sleep",
+                display={"mode": "SYSTEM"},
+                tier="CRITICAL",
+                dedupe_seconds=3600,
+                push=False,
+            )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("boot_resume_alert_failed err=%s", repr(exc)[:160])
+    try:
+        from src.llm.gate_policy import blocked_without_llm_in_registry
+        from src.llm.providers import make_trade_llm_client
+
+        if make_trade_llm_client() is None:
+            blocked = blocked_without_llm_in_registry()
+            _log.warning("llm_no_provider_blocked_strategies strategies=%s", blocked)
+            if blocked:
+                operator_alerts.raise_alert(
+                    "No LLM provider is configured, so these enabled strategies cannot trade: "
+                    + ", ".join(blocked)
+                    + ". Add an API key to .env (INSTALL.md section 7) and restart.",
+                    source="llm_no_provider_blocked",
+                    display={"mode": "SYSTEM"},
+                    tier="CRITICAL",
+                    dedupe_seconds=4 * 3600,
+                    push_title="STRATEGIES BLOCKED",
+                )
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("boot_llm_blocked_check_failed err=%s", repr(exc)[:160])
+
+
 async def _run(paper_mode: bool) -> None:
     global_cfg = _cfg("global")
     risk_cfg = _cfg("risk")
@@ -15665,6 +15710,7 @@ async def _run(paper_mode: bool) -> None:
     from src.infrastructure import operator_alerts as _operator_alerts
 
     _operator_alerts.configure(supervisor._alert_manager)
+    _announce_boot_faults(_operator_alerts)
     from src.risk.crm import set_system_halt as _set_system_halt
     from src.supervisor.supervisor import SystemLevel as _SystemLevel
 

@@ -27,4 +27,5 @@ ALL_CHECKS: list[Check] = [
     logs.NewException(logs.SCANNER, logs.STATE),
     logs.TelegramParse(logs.SCANNER),
     logs.BrokerAuth(logs.SCANNER),
+    logs.StrategyBlocked(logs.SCANNER),
 ]

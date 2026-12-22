@@ -140,10 +140,11 @@ def test_ungated_check_is_always_judged(cls) -> None:
 def test_every_check_is_either_gated_or_listed_as_ungated() -> None:
     gated = {od.Unfilled, mn.ReconStaleOrGaps, lv.LoopDead, lv.LoopStale, lv.CandlesStale}
     gated.add(lg.BrokerAuth)  # judged only 07:15-15:45 on a trading day (tested in test_logs.py)
+    gated.add(lg.StrategyBlocked)  # judged only in session (tested in test_logs.py)
     # the other log checks take a scanner, so they are not built here; they are always judged
     log_ungated = {lg.ErrorBurst, lg.RepeatException, lg.NewException, lg.TelegramParse}
     assert {type(c) for c in ALL_CHECKS} == gated | set(UNGATED) | log_ungated
-    assert len(ALL_CHECKS) == 21
+    assert len(ALL_CHECKS) == 22
 
 
 # ---- the runner ---------------------------------------------------------------------------

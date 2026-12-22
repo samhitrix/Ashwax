@@ -105,6 +105,10 @@
       "pattern": "Incorrect `api_key` or `access_token`",
       "count": 3,
       "window_min": 5
+    },
+    "logs.strategy_blocked": {
+      "count": 3,
+      "window_min": 30
     }
   },
   "loops": {

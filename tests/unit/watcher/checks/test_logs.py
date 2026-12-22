@@ -455,6 +455,7 @@ def test_log_checks_are_registered_in_group_logs_and_configured() -> None:
         "logs.new_exception",
         "logs.telegram_parse",
         "logs.broker_auth",
+        "logs.strategy_blocked",
     ]
     for cid in ids:
         assert by_id[cid].group == "logs" and cid in raw, cid
@@ -478,6 +479,7 @@ _ALL_CFG = AUTH_CFG | {
 
 def _all_five(sc, state):
     return [
+        lg.StrategyBlocked(sc),
         lg.ErrorBurst(sc),
         lg.RepeatException(sc),
         lg.NewException(sc, state),
@@ -539,3 +541,56 @@ async def test_new_signature_is_reported_again_until_its_run_was_committed(tmp_p
     await chk.commit()  # now it was stored
     r3 = await run_check(chk, FakeDB(state), ctx(t2 + timedelta(minutes=2), cfg=cfg), 20.0)
     assert r3.status == "OK"
+
+
+# ---- strategy blocked by a system fault ------------------------------------------------------
+
+BLOCK_CFG = {"count": 3, "window_min": 30}
+G9_MSG = (
+    "strategy=fake_desk | fake_desk_g9_no_verdict underlying=FAKE:IDX "
+    "- LLM gate required, cycle skipped (no provider configured)"
+)
+
+
+async def test_strategy_blocked_names_the_strategy_and_the_fix(tmp_path: Path) -> None:
+    sc, state = mk(tmp_path)
+    put(tmp_path, DAY, *errors(4, DAY, 600, G9_MSG, level="WARNING"))
+    r = await run_check(lg.StrategyBlocked(sc), FakeDB(state), ctx(cfg=BLOCK_CFG), 20.0)
+    assert r.status == "FINDING" and len(r.findings) == 1
+    f = r.findings[0]
+    assert (f.check_id, f.severity, f.mode) == ("logs.strategy_blocked", "P2", "system")
+    assert f.message.startswith("SYSTEM fake_desk cannot trade") and "API key" in f.message
+    assert f.evidence["strategy"] == "fake_desk" and f.evidence["count"] == 4
+    assert "FAKE:IDX" not in json.dumps(f.evidence)  # never a raw log line in the evidence
+
+
+async def test_strategy_blocked_uses_the_default_strategy_when_the_line_names_none(
+    tmp_path: Path,
+) -> None:
+    sc, state = mk(tmp_path)
+    msg = "scan skipped slot=a reason=no_llm_provider"
+    put(tmp_path, DAY, *errors(3, DAY, 300, msg, level="WARNING"))
+    r = await run_check(lg.StrategyBlocked(sc), FakeDB(state), ctx(cfg=BLOCK_CFG), 20.0)
+    assert r.findings[0].evidence["strategy"] == "llm_intraday_agent"
+
+
+async def test_strategy_blocked_below_count_or_unrelated_lines_is_quiet(tmp_path: Path) -> None:
+    sc, state = mk(tmp_path)
+    put(tmp_path, DAY, *errors(2, DAY, 300, G9_MSG, level="WARNING"))  # under count
+    put(tmp_path, DAY, *errors(9, DAY, 300, "strategy=x | seller_desk_cycle_no_trade", "WARNING"))
+    r = await run_check(lg.StrategyBlocked(sc), FakeDB(state), ctx(cfg=BLOCK_CFG), 20.0)
+    assert r.status == "OK"
+
+
+async def test_strategy_blocked_is_not_judged_outside_the_session(tmp_path: Path) -> None:
+    sc, state = mk(tmp_path)
+    put(tmp_path, DAY, *errors(9, DAY, 300, G9_MSG, level="WARNING"))
+    r = await run_check(
+        lg.StrategyBlocked(sc), FakeDB(state), ctx(session=False, cfg=BLOCK_CFG), 20.0
+    )
+    assert r.status == "OK" and r.judged is False
+
+
+def test_strategy_blocked_config_is_shipped() -> None:
+    raw = json.loads(DEFAULT_PATH.read_text(encoding="utf-8"))["checks"]
+    assert raw["logs.strategy_blocked"] == {"count": 3, "window_min": 30}

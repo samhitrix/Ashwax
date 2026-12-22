@@ -219,6 +219,19 @@ The order in which providers are tried for each job is set in `config/global.jso
 (`trade_gate`, `background`, `discretionary`, `swing_g9`, …). Providers without a key are
 skipped. If a strategy needs a G9 verdict and no provider answers, that trade is **not** taken.
 
+**What stops trading without a key.** With no LLM key the engine still runs, but every strategy that
+needs a G9 verdict is blocked by design (no verdict, no trade). These are blocked:
+`options_seller_desk_v3`, `options_expiry_day`, `nifty_weekly_iron_condor`, `breadth_gated_breakout`,
+`flat_resistance_breakout`, `llm_swing_agent`, `llm_intraday_agent`. These still trade, because they do
+not use the gate: both index straddles, `options_trend_call_buyer`, `options_intraday_short_premium`,
+`options_intraday_short_premium2` and `sma445_band_portfolio`. If you see only a few strategies trading,
+check this first. At startup the engine logs `llm_no_provider_blocked_strategies` with the exact list,
+and raises it on the Alerts tab and on Telegram. During market hours the Watcher check
+`logs.strategy_blocked` repeats the warning while a strategy keeps being refused.
+
+Put the keys in the project `.env`. A variable set only with `setx` for your own user is invisible to a
+service running as LocalSystem.
+
 ## 8. Telegram alerts (optional)
 
 1. In Telegram, message **@BotFather** → `/newbot` → copy the token.
@@ -351,6 +364,34 @@ Get-Content logs\service_stderr.log -Tail 40    # the real error is here when it
 When you check a restart, look at the timestamps in the log: if the last lines are old, the
 restart did not happen (usually because the shell is not elevated).
 
+### 11.4 Keep the PC awake (the usual reason a service "stops in the morning")
+
+A service has nobody at the keyboard, so Windows' idle timer puts the PC to sleep. Everything stops at
+once: no heartbeat, no entries, and the strategies' entry windows pass while the PC sleeps. A normal
+`python launcher.py` works only because you are sitting there. The launcher now asks Windows not to
+idle-sleep (`keep_awake_on` appears in `logs/launcher.log`), but lid-close, a manual Sleep and hibernate
+are Windows settings that no program can override. In an **Administrator** PowerShell:
+
+```powershell
+powercfg /change standby-timeout-ac 0       # never sleep on mains power
+powercfg /change hibernate-timeout-ac 0     # never hibernate on mains power
+powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS LIDACTION 0   # closing the lid: do nothing (on mains)
+powercfg /setactive SCHEME_CURRENT
+```
+
+Keep a laptop plugged in. To see what is holding or releasing the PC, and when it last woke:
+
+```powershell
+powercfg /requests        # python.exe should be listed under SYSTEM while AshwaX runs
+powercfg /lastwake
+```
+
+Event Viewer, Windows Logs, System, source `Kernel-Power` (event 42 = went to sleep, 107 = resumed),
+shows every sleep. Inside AshwaX, a gap of more than a minute between lines of `logs/supervisor.log`
+means the PC was suspended. If it sleeps anyway, the launcher logs `system_resume_detected`, sends a
+Telegram message when the network is back (how long it slept, how many market minutes were lost) and
+restarts the engine; the same text shows on the Alerts tab.
+
 ## 12. Verify the install
 
 ```bash
@@ -377,6 +418,9 @@ Then open <http://localhost:5173> and check:
 | `launcher.py` works in a terminal, but the **service** stops with `ModuleNotFoundError` | The service runs as LocalSystem and cannot see packages installed in your user folder. Install them machine-wide as Administrator and check with `python -s -c "import x"`; see §11.2. |
 | `nssm restart AshwaX`: `Can't open service! OpenService(): Access is denied` | The PowerShell window is not running as Administrator. Open it with Run as administrator (§11.1). |
 | `service_setup.ps1`: `NSSM is not installed and Chocolatey is not available` | Install NSSM (or Chocolatey) as described in §11.1, open a new Administrator PowerShell, run the script again. |
+| `orchestrator_hung_restarting` with `heartbeat_age_s` of hours, `*_missed_entry` around 09:50, holes of hours in `logs/supervisor.log` | The PC went to sleep. See section 11.4. |
+| `ConnectionResetError 10054` or `getaddrinfo failed` right after a gap in the log | Same cause: the network stack resets when Windows wakes. Section 11.4. |
+| Seller desk, expiry day, condor, breakout and LLM agents never trade; log says `g9_no_verdict`, `no_llm_provider` or `NO_KEY` | No LLM provider is configured. Add a key to `.env` (section 7) and restart. The strategies that do not need a key keep trading. |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |

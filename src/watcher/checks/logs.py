@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections import Counter
 from datetime import date, time, timedelta
 from pathlib import Path
@@ -318,7 +319,72 @@ class BrokerAuth(_LogCheck):
         ]
 
 
+_STRATEGY_FIELD = re.compile(r"strategy=([A-Za-z0-9_]+)")
+# Fault wording the engine logs when a strategy is stopped by the SYSTEM (no LLM answer, no bars),
+# never by the market: a desk with no candidates is normal and is not listed. Each row is
+# (text that must be in the log line, plain-English reason, strategy when the line names none).
+_BLOCK_FAULTS: tuple[tuple[str, str, str], ...] = (
+    (
+        "g9_no_verdict",
+        "no LLM provider answered (G9 gate needs one): add an API key to .env, INSTALL.md section 7",
+        "",
+    ),
+    (
+        "reason=no_llm_provider",
+        "no LLM provider is configured: add an API key to .env, INSTALL.md section 7",
+        "llm_intraday_agent",
+    ),
+    (
+        "reason=no_intraday_data",
+        "it has no intraday price bars to work from",
+        "llm_intraday_agent",
+    ),
+)
+
+
+class StrategyBlocked(_LogCheck):
+    """A strategy that cannot trade because of a system fault (see ``_BLOCK_FAULTS``), seen
+    ``count`` times in ``window_min`` minutes. One finding per (strategy, reason), cleared when
+    the log stops saying it. Judged only in session on a trading day. The engine already raises
+    its own "no entry" alert for a missed entry window, so that is not repeated here."""
+
+    id = "logs.strategy_blocked"
+
+    def judged(self, data: Rows, ctx: CheckContext) -> bool:
+        return ctx.in_session
+
+    async def fetch(self, db: ReadDB, ctx: CheckContext) -> Rows:
+        if not ctx.in_session:
+            return {}
+        hits: list[dict[str, Any]] = []
+        for e in await self._events(ctx, ctx.cfg["window_min"], _WARN_UP):
+            for marker, reason, default_strategy in _BLOCK_FAULTS:
+                if marker in e.text:
+                    found = _STRATEGY_FIELD.search(e.text)
+                    strategy = found.group(1) if found else default_strategy or "a strategy"
+                    hits.append({"strategy": strategy, "reason": reason, "ts": e.ts.isoformat()})
+                    break
+        return {"events": hits}
+
+    def evaluate(self, data: Rows, ctx: CheckContext) -> list[Finding]:
+        if not ctx.in_session:
+            return []
+        counts = Counter((h["strategy"], h["reason"]) for h in data.get("events", []))
+        window = ctx.cfg["window_min"]
+        return [
+            self._finding(
+                "P2",
+                f"strategy_blocked:{strategy}:{reason[:24]}",
+                f"SYSTEM {strategy} cannot trade right now: {reason}",
+                {"strategy": strategy, "count": n, "window_min": window},
+            )
+            for (strategy, reason), n in counts.items()
+            if n >= ctx.cfg["count"]
+        ]
+
+
 __all__ = [
+    "StrategyBlocked",
     "BrokerAuth",
     "ErrorBurst",
     "LateState",
