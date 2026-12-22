@@ -421,6 +421,7 @@ Then open <http://localhost:5173> and check:
 | `orchestrator_hung_restarting` with `heartbeat_age_s` of hours, `*_missed_entry` around 09:50, holes of hours in `logs/supervisor.log` | The PC went to sleep. See section 11.4. |
 | `ConnectionResetError 10054` or `getaddrinfo failed` right after a gap in the log | Same cause: the network stack resets when Windows wakes. Section 11.4. |
 | Seller desk, expiry day, condor, breakout and LLM agents never trade; log says `g9_no_verdict`, `no_llm_provider` or `NO_KEY` | No LLM provider is configured. Add a key to `.env` (section 7) and restart. The strategies that do not need a key keep trading. |
+| `git pull`: "Your local changes would be overwritten" | You edited a tracked `config/*.json` file. Stash it, pull, pop it; `.env` is never involved. See section 15. |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |
@@ -439,6 +440,64 @@ Do this only after the strategy has a long, positive **after-cost** paper record
 dozens of trades, profit factor ≥ 1.2, positive expectancy), the money limits in
 `config/capital.json` fit your account, and broker-side protective stops are confirmed working.
 To return to safety at any time, run `cp config/examples/*.json config/` and restart.
+
+## 15. Update to a newer version (keeps your `.env`)
+
+`.env`, `logs/`, the stored broker credentials (`config/.machine_secrets.dat`) and your database are
+**not tracked by git**, so `git pull` never reads, changes or deletes them. The files you can collide
+with are the tracked `config/*.json` ones (`capital.json`, `operator.json`, `risk.json`,
+`strategies_registry.json`, ...) if you edited them. Run these in PowerShell from the project folder.
+
+```powershell
+# 1. Stop AshwaX first (Administrator shell for the service)
+nssm stop AshwaX                      # or press Ctrl+C in the launcher window
+
+# 2. Back up your settings (copies, nothing is changed)
+Copy-Item .env ..\ashwax-env.backup
+Copy-Item config ..\ashwax-config.backup -Recurse
+
+# 3. See what you changed locally (empty output = nothing, the pull is trivial)
+git status --short
+
+# 4a. Nothing changed locally:
+git pull --ff-only
+
+# 4b. You edited config files: set them aside, pull, put them back
+git stash push -m "my settings" -- config
+git pull --ff-only
+git stash pop                         # conflict in a file? see the note below
+
+# 5. Install what the new version needs
+pip install -r requirements.txt       # as Administrator with the service's Python if you run the service (see 11.2)
+cd dashboard_react; npm install; cd ..
+
+# 6. Does the new .env.example have keys your .env lacks? (prints names only, never values)
+$have = Get-Content .env | ForEach-Object { ($_ -split '=')[0].Trim() -replace '^#\s*','' }
+Get-Content .env.example | Where-Object { $_ -match '^#?\s*[A-Z][A-Z0-9_]*=' } |
+  ForEach-Object { ($_ -split '=')[0].Trim() -replace '^#\s*','' } | Where-Object { $_ -notin $have }
+
+# 7. Start again (database migrations are applied automatically at start)
+nssm start AshwaX                     # or: python launcher.py
+```
+
+Afterwards check `logs\launcher.log` for `ashwax_starting` and no errors, and `logs\supervisor.log` for
+fresh heartbeats.
+
+**If `git stash pop` reports a conflict** in a config file, the new version changed the same lines
+you did. Open the file, keep the new structure and re-apply only your own values (the markers are
+`<<<<<<<`, `=======`, `>>>>>>>`), then save it. Do not run `git checkout -- .` to make the conflict go
+away: it throws your edits away. Your backup from step 2 is the reference. After resolving, mark the file resolved with
+`git add config\<file>.json` then `git reset -q` (this stages nothing, it only clears the conflict flag), and drop the
+stash with `git stash drop`.
+
+**If `git pull` says "Your local changes would be overwritten"**, you skipped step 4b: stash `config`
+as shown, pull, and pop.
+
+**Never use** `git reset --hard`, `git checkout .` or `git clean -fdx` to "get a clean update": the
+first two erase your config edits and `git clean -x` also deletes `.env`.
+
+Before restarting, confirm the paper locks you rely on are still in place (section 14): every segment
+and strategy should still show **paper** on the dashboard.
 
 ## Docker
 
