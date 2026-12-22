@@ -483,6 +483,7 @@ Then open <http://localhost:5173> and check:
 | `orchestrator_hung_restarting` with `heartbeat_age_s` of hours, `*_missed_entry` around 09:50, holes of hours in `logs/supervisor.log` | The PC went to sleep. See section 11.4. |
 | `ConnectionResetError 10054` or `getaddrinfo failed` right after a gap in the log | Same cause: the network stack resets when Windows wakes. Section 11.4. |
 | Seller desk, expiry day, condor, breakout and LLM agents never trade; log says `g9_no_verdict`, `no_llm_provider` or `NO_KEY` | No LLM provider is configured. Add a key to `.env` (section 7) and restart. The strategies that do not need a key keep trading. |
+| `git pull`: "Not possible to fast-forward" | Your copy has its own commits. Back them up on a branch and adopt GitHub's version; the steps are in section 15. |
 | `git pull`: "Your local changes would be overwritten" | You edited a tracked `config/*.json` file. Stash it, pull, pop it; `.env` is never involved. See section 15. |
 | LLM Models card still says `NO_KEY` after you added a key | Run `python -m src.llm.key_check`. Then restart AshwaX (keys are read at start), make sure the line in `.env` has no leading `#` and the file is really named `.env` (not `.env.txt`), and check the card's "Last check" time is after the restart. Section 7. |
 | LLM Models card: `QUOTA` (rate limit reached) | Not a broken key: the free tier's per-minute cap is used up. It clears by itself. Add the free Cloudflare keys so news stops sharing Groq's quota (section 7). |
@@ -559,6 +560,22 @@ stash with `git stash drop`.
 
 **If `git pull` says "Your local changes would be overwritten"**, you skipped step 4b: stash `config`
 as shown, pull, and pop.
+
+**If `git pull --ff-only` says "Not possible to fast-forward"** (or `git log` shows commits of your own, such
+as "sync1", that are not on GitHub), your copy has local commits, so it has diverged. Keep them on a backup
+branch, then adopt GitHub's version, then re-apply only what you still need. `.env` is not tracked, so it is
+never touched. In PowerShell, with AshwaX stopped:
+
+```powershell
+git fetch origin
+git status --short                           # anything listed here is an uncommitted edit: stash it first (next line)
+git stash push -m "my edits" -- config       # only if config files were listed
+git branch backup-my-commits                 # your own commits are now safe on this branch
+git diff --stat origin/main...backup-my-commits   # exactly what YOUR commits changed (read it)
+git reset --hard origin/main                 # safe here: nothing is lost, it is all on backup-my-commits
+git stash pop                                # only if you stashed
+# a file of yours you still want: git checkout backup-my-commits -- path\to\file
+```
 
 **Never use** `git reset --hard`, `git checkout .` or `git clean -fdx` to "get a clean update": the
 first two erase your config edits and `git clean -x` also deletes `.env`.
