@@ -1,6 +1,6 @@
 {
   "_options": {
-    "_note": "Details removed from the public copy."
+    "_note": "Registry shim ONLY -- the real logic is src/options/trend_call_buyer.py, driven by orchestrator._options_trend_call_buyer_loop; rules in config/options_settings.json options_trading.options_trend_call_buyer. entry_conditions are deliberately impossible (RSI > 1000) so this spec never fires through the per-bar USS scan; direction MUST stay LONG. 'enabled' in the registry IS a live switch."
   },
   "meta": {
     "name": "options_trend_call_buyer",

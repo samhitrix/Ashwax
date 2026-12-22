@@ -13,7 +13,9 @@ from src.llm.gate_policy import (
     GatePolicyError,
     blocked_without_llm_in_registry,
     load_gate_policy,
+    load_min_confidence,
     parse_gate_policy,
+    parse_min_confidence,
     strategies_blocked_without_llm,
 )
 from src.llm.trade_evaluator import evaluate_trade_gated
@@ -111,3 +113,20 @@ async def test_gated_evaluator_reports_attempts_when_all_fail() -> None:
     assert v["evaluated"] is False
     assert v["attempts"] == 2
     assert "no verdict after 2 attempts" in v["llm_reason"]
+
+
+def test_parse_min_confidence_reads_listed_strategies_only() -> None:
+    entries = [{"name": "a", "llm_min_confidence": 0.45}, {"name": "b"}]
+    assert parse_min_confidence(entries) == {"a": 0.45}
+
+
+@pytest.mark.parametrize("bad", [0, -0.1, 1.5])
+def test_parse_min_confidence_rejects_out_of_range(bad: float) -> None:
+    with pytest.raises(GatePolicyError):
+        parse_min_confidence([{"name": "a", "llm_min_confidence": bad}])
+
+
+def test_shipped_registry_floors_the_two_intraday_llm_strategies() -> None:
+    floors = load_min_confidence()
+    assert floors["llm_trader_vol_fade"] == 0.45
+    assert floors["llm_intraday_agent"] == 0.45

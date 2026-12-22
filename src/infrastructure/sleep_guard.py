@@ -56,7 +56,7 @@ def keep_system_awake(stop: threading.Event | None = None) -> threading.Thread |
         try:
             import ctypes
 
-            prev = ctypes.windll.kernel32.SetThreadExecutionState(  # type: ignore[attr-defined]
+            prev = ctypes.windll.kernel32.SetThreadExecutionState(
                 ES_CONTINUOUS | ES_SYSTEM_REQUIRED
             )
             result.append(prev != 0)  # 0 means the call failed
@@ -70,7 +70,7 @@ def keep_system_awake(stop: threading.Event | None = None) -> threading.Thread |
             with contextlib.suppress(Exception):
                 import ctypes
 
-                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)  # type: ignore[attr-defined]
+                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
 
     t = threading.Thread(target=_hold, name="keep_awake", daemon=True)
     t.start()

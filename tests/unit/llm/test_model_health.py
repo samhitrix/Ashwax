@@ -412,3 +412,17 @@ async def test_write_token_usage_snapshot_never_raises_on_write_failure(
     """Best-effort: a write failure must not break the health loop it piggybacks on."""
     monkeypatch.setattr(mh, "_TOKEN_USAGE_PATH", Path("/nonexistent/dir/file.json"))
     await mh.write_token_usage_snapshot()  # must not raise
+
+
+def test_shipped_config_probes_providers_on_every_start() -> None:
+    """A key added before a restart must be checked at that restart, not hours later: the shipped
+    minimum interval is 0, so a probe that finished a minute ago never skips the boot probe."""
+    from datetime import UTC, datetime, timedelta
+
+    from src.llm import providers as P
+    from src.llm.call_caps import startup_probe_due
+
+    minutes = float(P._llm_cfg()["health_probe"]["startup_min_interval_minutes"])
+    now = datetime.now(UTC)
+    assert minutes == 0.0
+    assert startup_probe_due((now - timedelta(minutes=1)).isoformat(), now, minutes)

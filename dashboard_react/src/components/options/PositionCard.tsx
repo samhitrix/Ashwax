@@ -48,9 +48,9 @@ function IndexTicker({ underlying, spot }: { underlying: string; spot: number | 
 function Stat({ label, value, sub, valueClass, tint }: { label: string; value: string; sub?: string; valueClass?: string; tint?: string }) {
   return (
     <div className={cn('flex-1 shrink-0 px-3 py-3 text-center whitespace-nowrap border-r border-gray-800 last:border-0', tint)}>
-      <div className="text-xs text-gray-500">{label}</div>
+      <div className="text-xs text-gray-400">{label}</div>
       <div className={cn('text-lg font-semibold tabular-nums mt-1', valueClass ?? 'text-gray-100')}>{value}</div>
-      {sub && <div className="text-[11px] text-gray-500 mt-0.5">{sub}</div>}
+      {sub && <div className="text-[11px] text-gray-400 mt-0.5">{sub}</div>}
     </div>
   );
 }
@@ -71,11 +71,14 @@ function structureName(p: ViewPosition): string | null {
 }
 
 const LEG_COLS ='grid grid-cols-[minmax(0,2.6fr)_minmax(0,0.6fr)_minmax(0,0.6fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)] gap-3 items-center';
+// Closed cards carry one more column (Exit AND LTP now), so they get their own grid.
+const LEG_COLS_CLOSED ='grid grid-cols-[minmax(0,2.6fr)_minmax(0,0.6fr)_minmax(0,0.6fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)_minmax(0,0.9fr)] gap-3 items-center';
 
 /** One options structure: header, single-line stats row, legs. */
 export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
   const isOpen = p.status === 'OPEN';
   const [showPayoff, setShowPayoff] = useState(false);
+  const legCols = isOpen ? LEG_COLS : LEG_COLS_CLOSED;
   const away = (level: number | null | undefined) =>
     level != null && isOpen && p.pnl != null ? `${fmtRupees(Math.abs(level - p.pnl))} away` : undefined;
   const breakeven = p.breakeven?.length
@@ -153,12 +156,13 @@ export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
 
       <div className="overflow-x-auto mt-4">
         <div className="min-w-[680px] text-sm">
-          <div className={cn(LEG_COLS, 'px-2 py-2.5 text-xs text-gray-500 border-b border-gray-800')}>
+          <div className={cn(legCols, 'px-2 py-2.5 text-xs text-gray-400 border-b border-gray-800')}>
             <span>Name</span>
             <span className="text-right">Side</span>
             <span className="text-right">Lots</span>
             <span className="text-right">Avg</span>
-            <span className="text-right">{isOpen ? 'LTP' : 'Exit'}</span>
+            {!isOpen && <span className="text-right">Exit</span>}
+            <span className="text-right">LTP</span>
             <span className="text-right">Booked</span>
             <span className="text-right">Unbooked</span>
             <span className="text-right">P/L</span>
@@ -166,12 +170,14 @@ export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
           {p.visibleLegs.length === 0 && <div className="px-2 py-3 text-gray-500">—</div>}
           {p.visibleLegs.map((leg) => {
             const closedLeg = leg.state === 'CLOSED' || !isOpen;
-            const px = closedLeg ? leg.exitPremium : leg.ltp;
+            // Closed card: Exit column = fill price, LTP column = the market price now. Open card: one LTP
+            // column, except a leg stopped out earlier (state CLOSED) keeps showing its exit price there.
+            const px = closedLeg && isOpen ? leg.exitPremium : leg.ltp;
             const sell = leg.direction !== 'BUY';
             return (
               <div
                 key={`${leg.tradingsymbol}-${leg.state ?? ''}-${leg.exitAt ?? ''}`}
-                className={cn(LEG_COLS, 'px-2 min-h-[50px] border-b border-gray-800 last:border-0', closedLeg && isOpen ? 'text-gray-500 bg-[#0d1117]' : 'text-gray-200')}
+                className={cn(legCols, 'px-2 min-h-[50px] border-b border-gray-800 last:border-0', closedLeg && isOpen ? 'text-gray-400 bg-[#0d1117]' : 'text-gray-100')}
               >
                 <span className="flex items-center gap-2 min-w-0">
                   <span className="shrink-0">
@@ -187,6 +193,7 @@ export function PositionCard({ p, title }: { p: ViewPosition; title: string }) {
                 <span className={cn('text-right text-xs font-semibold', sell ? 'text-red-400' : 'text-green-400')}>{sell ? 'SELL' : 'BUY'}</span>
                 <span className="text-right tabular-nums">{closedLeg && isOpen ? 0 : `${sell ? '−' : ''}${leg.lots}`}</span>
                 <span className="text-right tabular-nums">{leg.premium.toFixed(2)}</span>
+                {!isOpen && <span className="text-right tabular-nums">{leg.exitPremium != null ? leg.exitPremium.toFixed(2) : '—'}</span>}
                 <span className="text-right tabular-nums">{px != null ? px.toFixed(2) : '—'}</span>
                 <span className={cn('text-right tabular-nums', closedLeg ? pnlClass(leg.pnl) : '')}>{closedLeg ? fmtSigned(leg.pnl) : '0'}</span>
                 <span className={cn('text-right tabular-nums', closedLeg ? '' : pnlClass(leg.pnl))}>{closedLeg ? '0' : fmtSigned(leg.pnl)}</span>

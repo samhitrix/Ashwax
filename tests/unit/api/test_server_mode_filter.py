@@ -90,6 +90,7 @@ class _FakePositionsPool:
             return [
                 {
                     "symbol": "LIVE1",
+                    "agent_trade_id": "T-LIVE1",
                     "strategy_name": "",
                     "initial_sl": None,
                     "current_sl": None,
@@ -106,6 +107,7 @@ class _FakePositionsPool:
                 "quantity": 20,
                 "fill_price": 200.0,
                 "entry_timestamp": None,
+                "agent_trade_id": "T-PAPER1",
                 "strategy_name": "",
                 "initial_sl": None,
                 "current_sl": None,

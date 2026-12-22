@@ -123,13 +123,14 @@ class Notifier:
                 or (ev.kind == EventKind.LLM_HEALTH and ev.get("overall") not in (None, "OK"))
                 or (ev.kind == EventKind.LLM_FUNNEL and ev.get("outcome") in FAILURE_OUTCOMES)
             )
-            if not failed:
+            review = ev.kind == EventKind.TRADE_REVIEW
+            if not (failed or review):
                 return
             display = alert_display.from_event(ev)
             operator_alerts.mirror_notification(
                 text,
                 source=f"telegram:{ev.kind.value}:{ev.symbol or ev.agent_trade_id or '-'}",
-                tier="ALERT",
+                tier="INFO" if review else "ALERT",  # a daily report must not chime
                 display=display,
             )
         except Exception:  # noqa: BLE001

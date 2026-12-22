@@ -67,7 +67,9 @@ def _vf_journal(tmp: Path, day: str) -> Path:
     return p
 
 
-async def test_record_tick_journals_crossing_then_summary_and_sends_no_order(tmp_path: Path) -> None:
+async def test_record_tick_journals_crossing_then_summary_and_sends_no_order(
+    tmp_path: Path,
+) -> None:
     broker = _Broker({"AAA": 104.0, "BBB": 202.0})  # book = (-4 + -1)/2 = -2.5%
     repo, shared = _Repo(), {}
     shared.update(trade_repo=repo, broker=broker)
@@ -76,7 +78,9 @@ async def test_record_tick_journals_crossing_then_summary_and_sends_no_order(tmp
     vf = _vf_journal(tmp_path, "2026-01-15")
 
     await bs.record_tick(shared, datetime(2026, 1, 15, 12, 0, tzinfo=IST), cfg, vf, out)
-    await bs.record_tick(shared, datetime(2026, 1, 15, 12, 1, tzinfo=IST), cfg, vf, out)  # no repeats
+    await bs.record_tick(
+        shared, datetime(2026, 1, 15, 12, 1, tzinfo=IST), cfg, vf, out
+    )  # no repeats
     lines = [json.loads(x) for x in out.read_text().splitlines()]
     assert [(r["event"], r["threshold_pct"]) for r in lines] == [("cross", 1.0), ("cross", 2.0)]
     assert lines[0]["open_spread_pct"] == {"AAA": None, "BBB": None}

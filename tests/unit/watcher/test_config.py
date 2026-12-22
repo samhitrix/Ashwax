@@ -22,7 +22,7 @@ def test_shipped_config_loads_and_is_enabled_in_alert_only_mode() -> None:
     assert cfg.heartbeat_dead_s == 90
     assert cfg.notify["p3_digest_hhmm"] == "15:50"
     assert "orders.unfilled" in cfg.checks
-    assert len(cfg.loops) == 14  # the loops that tick, incl. _fix_request_loop
+    assert len(cfg.loops) == 15  # the loops that tick, incl. _fix_request_loop
 
 
 @pytest.mark.parametrize(

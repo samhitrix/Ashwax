@@ -194,6 +194,37 @@ def _g9(strategy: str, mode: str, flag: str = "OK", required: bool = False) -> G
     return crm._g9_llm_confirmation(sig, ctx, 300).decision
 
 
+def _g9_floor(conf: float, flag: str = "NEUTRAL", floors: dict[str, float] | None = None):
+    sig = _sig(OWN)
+    sig.meta.update(llm_evaluated=True, llm_flag=flag, llm_confidence=conf, llm_provider="x")
+    ctx = _ctx(
+        "paper",
+        g9_min_confidence=0.35,
+        llm_gate_required={OWN: False},
+        llm_min_confidence=floors if floors is not None else {OWN: 0.45},
+    )
+    return crm._g9_llm_confirmation(sig, ctx, 300)
+
+
+def test_g9_min_confidence_blocks_paper_own_book_below_floor() -> None:
+    res = _g9_floor(0.42)
+    assert res.decision == GateDecision.BLOCK
+    assert "0.42 below floor 0.45" in res.reason
+
+
+def test_g9_min_confidence_passes_at_or_above_floor() -> None:
+    assert _g9_floor(0.45).decision == GateDecision.PASS
+    assert _g9_floor(0.62).decision == GateDecision.PASS
+
+
+def test_g9_min_confidence_makes_reject_binding_for_own_book() -> None:
+    assert _g9_floor(0.90, flag="REJECT").decision == GateDecision.BLOCK
+
+
+def test_g9_without_min_confidence_stays_advisory_for_own_book() -> None:
+    assert _g9_floor(0.10, floors={}).decision == GateDecision.PASS
+
+
 def test_g9_verdict_is_advisory_for_paper_intraday_own_book() -> None:
     assert _g9(OWN, "paper") == GateDecision.PASS
     assert _g9(OWN, "paper", flag="REJECT") == GateDecision.PASS

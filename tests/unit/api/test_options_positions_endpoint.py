@@ -6,7 +6,7 @@ strike-ladder tab. DB truth: options_positions (migration 051 + is_paper from
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -301,6 +301,139 @@ def _strangle_legs_json() -> str:
     )
 
 
+def _both_legs_stopped_json() -> str:
+    """options_intraday_short_premium after SHORT_PREMIUM_ALL_LEGS_STOPPED: every leg sits in legs["closed"]."""
+
+    def leg(symbol: str, kind: str, strike: float, premium: float, exit_px: float) -> dict[str, Any]:
+        return {
+            "tradingsymbol": symbol,
+            "instrument_type": kind,
+            "strike": strike,
+            "direction": "SELL",
+            "lots": 2,
+            "lot_size": 65,
+            "premium": premium,
+            "exit_premium": exit_px,
+            "exit_at": "2031-03-10T10:42:00+05:30",
+            "reason": "SHORT_PREMIUM_SL 23%",
+        }
+
+    return json.dumps(
+        {
+            "protection": [],
+            "income": [],
+            "closed": [
+                leg("NFO:NIFTYTEST22300PE", "PE", 22300.0, 6.00, 8.50),
+                leg("NFO:NIFTYTEST22600CE", "CE", 22600.0, 9.00, 8.25),
+            ],
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_closed_card_shows_ltp_for_legs_stopped_out_earlier(monkeypatch):
+    """Closed cards show Exit AND the price now. Legs that were stopped out one at a time live under
+    legs["closed"], not in income/protection, and used to come back with ltp None (the '—' on screen)."""
+    closed_at = datetime.now(UTC)
+    monkeypatch.setattr(
+        server,
+        "_db_pool",
+        _FakePool(
+            [
+                _row(
+                    position_id="OPT-X",
+                    strategy_type="options_intraday_short_premium",
+                    status="CLOSED",
+                    legs=_both_legs_stopped_json(),
+                    realized_pnl=-500.0,
+                    closed_at=closed_at,
+                )
+            ]
+        ),
+    )
+    asked: list[list[str]] = []
+
+    def _ltp(symbols: list[str]) -> dict[str, dict[str, float]]:
+        asked.append(list(symbols))
+        return {
+            "NFO:NIFTYTEST22300PE": {"last_price": 1.5},
+            "NFO:NIFTYTEST22600CE": {"last_price": 0.05},
+        }
+
+    monkeypatch.setattr(server, "_kite", lambda: type("K", (), {"ltp": lambda self, s: _ltp(s)})())
+
+    row = (await server.get_options_positions(closed="today"))[0]
+
+    by_type = {leg["instrumentType"]: leg for leg in row["legs"]}
+    assert by_type["PE"]["ltp"] == 1.5 and by_type["PE"]["exitPremium"] == 8.5
+    assert by_type["CE"]["ltp"] == 0.05 and by_type["CE"]["exitPremium"] == 8.25
+    assert row["pnl"] == -500.0  # display only: the realized figure is untouched
+    assert {"NFO:NIFTYTEST22300PE", "NFO:NIFTYTEST22600CE"} <= set(asked[0])
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_leg_of_a_still_open_position_gets_its_ltp_too(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_db_pool",
+        _FakePool(
+            [
+                _row(
+                    position_id="OPT-S",
+                    strategy_type="options_intraday_short_premium",
+                    legs=_strangle_legs_json(),
+                    net_credit=15795.0,
+                    max_profit=15795.0,
+                )
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        server,
+        "_kite",
+        lambda: _FakeKite(
+            {
+                "NFO:NIFTY26JAN22600CE": {"last_price": 30.00},
+                "NFO:NIFTY26JAN22300PE": {"last_price": 52.0},
+            }
+        ),
+    )
+
+    row = (await server.get_options_positions())[0]
+
+    pe = next(leg for leg in row["legs"] if leg["instrumentType"] == "PE")
+    assert pe["state"] == "CLOSED" and pe["exitPremium"] == 48.0 and pe["ltp"] == 52.0
+    # unchanged by the extra price: booked is the realized leg only
+    assert row["bookedPnl"] == pytest.approx((40.00 - 48.00) * 195)
+
+
+@pytest.mark.asyncio
+async def test_closed_leg_without_a_price_still_shows_exit_and_no_ltp(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_db_pool",
+        _FakePool(
+            [
+                _row(
+                    position_id="OPT-S",
+                    strategy_type="options_intraday_short_premium",
+                    legs=_strangle_legs_json(),
+                    net_credit=15795.0,
+                    max_profit=15795.0,
+                )
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        server, "_kite", lambda: _FakeKite({"NFO:NIFTY26JAN22600CE": {"last_price": 30.00}})
+    )
+
+    pe = next(
+        leg for leg in (await server.get_options_positions())[0]["legs"] if leg["state"] == "CLOSED"
+    )
+    assert pe["exitPremium"] == 48.0 and pe["ltp"] is None
+
+
 @pytest.mark.asyncio
 async def test_a_leg_stopped_out_while_the_position_is_open_is_shown_and_booked(monkeypatch):
     """Dashboard showed +2,086 (the CE only) and 'Booked 0': the stopped PE leg's -1,736 vanished from
@@ -314,8 +447,8 @@ async def test_a_leg_stopped_out_while_the_position_is_open_is_shown_and_booked(
                     position_id="OPT-S",
                     strategy_type="options_intraday_short_premium",
                     legs=_strangle_legs_json(),
-                    net_credit=15307.5,
-                    max_profit=15307.5,
+                    net_credit=15795.0,
+                    max_profit=15795.0,
                 )
             ]
         ),
@@ -363,8 +496,8 @@ async def test_headline_numbers_follow_the_remaining_leg_once_a_leg_is_stopped(m
                     position_id="OPT-S",
                     strategy_type=sp.SHORT_PREMIUM_TYPE,
                     legs=_strangle_legs_json(),
-                    net_credit=15307.5,
-                    max_profit=15307.5,
+                    net_credit=15795.0,
+                    max_profit=15795.0,
                     max_loss=3521.0,
                 )
             ]

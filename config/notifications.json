@@ -17,7 +17,8 @@
     "holiday_list_missing": true,
     "holiday_list_updated": true,
     "sma445_band_daily": true,
-    "broker_login": true
+    "broker_login": true,
+    "trade_review": true
   },
   "throttle": {
     "modify_min_seconds_per_trade": 90,

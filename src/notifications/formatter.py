@@ -205,6 +205,37 @@ def format_holiday_list_updated(ev: NotificationEvent) -> str:
     return _clip("\n".join(lines))
 
 
+def format_trade_review(ev: NotificationEvent) -> str:
+    """Daily trade review: rupees lost to slippage and charges, paper and live apart."""
+    day = escape_html(str(ev.get("date") or ""))
+    modes = ev.get("modes") or {}
+    lines = [
+        f"🧾 <b>TRADE REVIEW {day}</b>",
+        "Rupees lost to slippage and charges (positive = lost)",
+    ]
+    for key, tag in (("live", "LIVE"), ("paper", "PAPER")):
+        m = modes.get(key)
+        if not m:
+            continue
+        lines.append(
+            f"\n<b>{tag}</b> today Rs {float(m['day_total']):,.0f} ({m['day_trades']} trades), "
+            f"last {ev.get('days')} days Rs {float(m['window_total']):,.0f}"
+        )
+        lines += [f"• {escape_html(str(n))}: Rs {float(v):,.0f}" for n, v in m["top"]]
+        if m["cost_flags"]:
+            lines.append("Costs too high: " + escape_html(", ".join(m["cost_flags"])))
+        if m["late_exits"] or m["no_stop"]:
+            lines.append(
+                f"Late intraday exits {m['late_exits']}, trades with no stop {m['no_stop']}"
+            )
+    if ev.get("stuck_intents"):
+        lines.append(f"\nOrder intents stuck over 24h: {ev.get('stuck_intents')}")
+    lines.append(
+        "\nPaper stop slippage is the model's, not the market's. Full report: logs/reviews."
+    )
+    return _clip("\n".join(lines))
+
+
 def format_sma445_band_daily(ev: NotificationEvent) -> str:
     """Daily SMA445 band paper book (the design notes)."""
 
@@ -746,6 +777,7 @@ _DISPATCH = {
     EventKind.HOLIDAY_LIST_MISSING: format_holiday_list_missing,
     EventKind.HOLIDAY_LIST_UPDATED: format_holiday_list_updated,
     EventKind.SMA445_BAND_DAILY: format_sma445_band_daily,
+    EventKind.TRADE_REVIEW: format_trade_review,
 }
 
 

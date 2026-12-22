@@ -51,6 +51,9 @@ TOKEN_ENV: dict[str, str] = {
 
 # Below the dashboard's 5s poll (same reasoning as server.py's 3s positions TTL).
 LTP_TTL_SECONDS = 3.0
+# While the Kite WebSocket cache is healthy a read costs no REST quota, so a price is held only this
+# long (just enough to coalesce the several endpoints asking on one poll).
+FEED_LTP_TTL_SECONDS = 0.5
 # Providers whose REST budget is too small to poll per symbol (one call per symbol, a
 # per-API-key budget shared with the orchestrator). Used by the dashboard only when sole.
 RATE_CAPPED_PROVIDERS: frozenset[str] = frozenset({"flattrade"})
@@ -299,14 +302,45 @@ class BrokerAccess:
         names = getattr(router, "names", None) or []
         return any(n in RATE_CAPPED_PROVIDERS for n in names)
 
+    async def start_feed(self, cfg: dict[str, Any]) -> bool:
+        """Start this process's own Kite WebSocket quote cache (global.json market_data.kite_ws) on the
+        router's Kite provider, so dashboard prices stop depending on 1 request/second REST. Never
+        raises: any fault leaves every read on REST exactly as before. True when a feed was started."""
+        if cfg.get("enabled") is not True:
+            return False
+        try:
+            router = self.require_router()
+            kite = router.provider("kite")
+            if kite is None or not hasattr(kite, "start_feed"):
+                return False
+            await kite.start_feed(
+                max_symbols=int(cfg.get("max_symbols", 1500)), mode=str(cfg.get("mode", "quote"))
+            )
+            return self.feed_healthy() or getattr(kite, "_feed", None) is not None
+        except Exception as exc:  # noqa: BLE001 -- REST keeps serving
+            _log.warning("api_kite_feed_start_failed err=%s -- prices stay on REST", exc)
+            return False
+
+    def feed_healthy(self) -> bool:
+        """The Kite provider's WebSocket cache is connected and ticking (False with no router/feed)."""
+        check = getattr(getattr(self._router, "provider", lambda _n: None)("kite"), "feed_healthy", None)
+        try:
+            return bool(callable(check) and check())
+        except Exception:  # noqa: BLE001 -- a hint only
+            return False
+
     async def ltp(self, keys: list[str]) -> dict[str, dict[str, float]]:
         """Kite-shaped {key: {"last_price": x}} from the configured providers.
 
         Each symbol's price is reused for LTP_TTL_SECONDS (RATE_CAPPED_LTP_TTL_SECONDS when a
-        rate-capped provider serves): several dashboard endpoints ask for the same symbols on
-        one poll, and a REST-only provider must not pay for each of them."""
+        rate-capped provider serves, FEED_LTP_TTL_SECONDS while the WebSocket cache is healthy):
+        several dashboard endpoints ask for the same symbols on one poll, and a REST-only provider
+        must not pay for each of them."""
         router = self.require_router()
-        ttl = RATE_CAPPED_LTP_TTL_SECONDS if self.rate_capped() else LTP_TTL_SECONDS
+        if self.rate_capped():
+            ttl = RATE_CAPPED_LTP_TTL_SECONDS
+        else:
+            ttl = FEED_LTP_TTL_SECONDS if self.feed_healthy() else LTP_TTL_SECONDS
         now = self._clock()
         fresh = {
             k: hit[1]

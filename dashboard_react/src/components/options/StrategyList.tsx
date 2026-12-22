@@ -1,9 +1,10 @@
 import { cn } from '../../utils/cn';
 import { summarize, type StrategyGroup } from './aggregate';
 import { exitText, fmtSigned, pnlClass } from './format';
-import { ClosedToggle, ModeBadge, PnlSummaryCard } from './widgets';
+import { ClosedToggle, ModeBadge, PnlSummaryCard, StatusBadge } from './widgets';
 
-const COLS = 'grid grid-cols-[minmax(0,2.4fr)_minmax(0,0.8fr)_minmax(0,1.6fr)_minmax(0,0.5fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,1.3fr)_minmax(0,0.9fr)] gap-3 items-center';
+// Strategy | Mode | Status | Underlying | Legs | Total P&L | Target | Stop | Booked
+const COLS = 'grid grid-cols-[minmax(0,2.4fr)_minmax(0,0.8fr)_minmax(0,0.8fr)_minmax(0,1fr)_minmax(0,0.6fr)_minmax(0,1fr)_minmax(0,1.3fr)_minmax(0,1.3fr)_minmax(0,0.9fr)] gap-3 items-center';
 
 /** Screen 1: every strategy with something to show, one row per strategy + mode. */
 export function StrategyList({
@@ -46,11 +47,12 @@ export function StrategyList({
         <h3 className="text-lg font-semibold text-white mb-4">Option strategies</h3>
         <div className="overflow-x-auto border border-gray-800 rounded-lg">
           <div className="min-w-[860px]">
-            <div className={cn(COLS, 'px-4 py-3 text-xs text-gray-500 bg-[#0d1117] border-b border-gray-800')}>
+            <div className={cn(COLS, 'px-4 py-3 text-xs text-gray-400 bg-[#0d1117] border-b border-gray-800')}>
               <span>Strategy</span>
               <span>Mode</span>
+              <span>Status</span>
               <span>Underlying</span>
-              <span className="text-right">Legs</span>
+              <span className="text-center">Legs</span>
               <span className="text-right">Total P&amp;L</span>
               <span className="text-right">Target (exit)</span>
               <span className="text-right">Stop Loss (exit)</span>
@@ -69,8 +71,9 @@ export function StrategyList({
               >
                 <span className="font-semibold text-indigo-400 truncate">{g.name}</span>
                 <span><ModeBadge isPaper={g.isPaper} /></span>
-                <span className="text-gray-300 truncate">{g.underlyings}</span>
-                <span className="text-right tabular-nums text-gray-300" title="open legs / total legs">{g.openLegs}/{g.totalLegs}</span>
+                <span><StatusBadge status={g.status} /></span>
+                <span className="text-gray-100 truncate">{g.underlyings}</span>
+                <span className="text-center tabular-nums text-gray-100" title="open legs / total legs">{g.openLegs}/{g.totalLegs}</span>
                 <span className={cn('text-right font-semibold tabular-nums', pnlClass(g.total))}>{fmtSigned(g.total)}</span>
                 <span className="text-right tabular-nums text-green-400 truncate">{exitText(g.target, g.targetPct, 1)}</span>
                 <span className="text-right tabular-nums text-red-400 truncate">{exitText(g.stop, g.stopPct, -1)}</span>

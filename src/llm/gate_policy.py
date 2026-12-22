@@ -62,6 +62,30 @@ def blocked_without_llm_in_registry(path: Path | None = None) -> list[str]:
     return strategies_blocked_without_llm(list(raw.get("strategies", [])))
 
 
+def parse_min_confidence(entries: list[dict[str, Any]]) -> dict[str, float]:
+    """Per-strategy G9 confidence floor from registry `llm_min_confidence` (0 < x <= 1).
+
+    A strategy listed here is blocked by G9 below this score even when it is a paper own-book
+    strategy (whose verdict is otherwise advisory). Unlisted strategies keep the global floor.
+    """
+    floors: dict[str, float] = {}
+    for e in entries:
+        name = e.get("name")
+        if not name or "llm_min_confidence" not in e:
+            continue
+        floor = float(e["llm_min_confidence"])
+        if not 0.0 < floor <= 1.0:
+            raise GatePolicyError(f"{name}: llm_min_confidence must be in (0, 1], got {floor}")
+        floors[name] = floor
+    return floors
+
+
+def load_min_confidence(path: Path | None = None) -> dict[str, float]:
+    """parse_min_confidence for the shipped (or given) strategies registry."""
+    raw = json.loads((path or _REGISTRY).read_text(encoding="utf-8"))
+    return parse_min_confidence(list(raw.get("strategies", [])))
+
+
 def load_gate_policy(path: Path | None = None) -> tuple[dict[str, bool], set[str]]:
     raw = json.loads((path or _REGISTRY).read_text(encoding="utf-8"))
     return parse_gate_policy(list(raw.get("strategies", [])))

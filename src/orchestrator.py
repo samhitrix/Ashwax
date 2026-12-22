@@ -1,7 +1,7 @@
 """
 src/orchestrator.py — MAIN ENTRY POINT for the ashwax trading engine.
 
-Per docs/09-multiprocess-engine.md boot sequence:
+Per the design notes boot sequence:
   1. Singleton lock
   2. Kill zombies, clear SHM
   3. Connect broker
@@ -10781,6 +10781,10 @@ _G9_TRAIL_ONLY_EXIT_PLANS: dict[str, str] = {
     ),
 }
 
+# Strategies whose stored target is a far placeholder the engine needs (a non-zero value) but that never
+# fires (vol-fade: far_target_pct = 50). The dashboard shows no target for them instead of a wrong price.
+PLACEHOLDER_TARGET_STRATEGIES: frozenset[str] = frozenset({"llm_trader_vol_fade"})
+
 
 def _amo_valid_until(placed_at: Any) -> Any:
     """Close of the first trading session an AMO placed at ``placed_at`` is valid for."""
@@ -14354,6 +14358,15 @@ async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None
                             chains=_fetched_chains,
                         ),
                     )
+                    # Exit what-if recorder: mark every tracked early exit (one batched, non-priority LTP call).
+                    if _sessions.is_regular_session(now, "nse_fo") or _sessions.is_regular_session(
+                        now
+                    ):
+                        from src.analytics import exit_counterfactual as _exit_whatif
+
+                        await _sweep(
+                            "exit_whatif", lambda: _exit_whatif.sample(broker.get_ltp, now)
+                        )
                     # see docstring — no per-position margin source yet
                     await _sweep("margin", lambda: desk.sweep_margin_monitor({}))
                     await _sweep(
@@ -14377,6 +14390,53 @@ async def _seller_desk_loop(shared: dict[str, Any], stop: asyncio.Event) -> None
         await asyncio.sleep(300.0)
 
 
+FAST_POLL_SECONDS = 1.0
+
+
+def _feed_poll_seconds(shared: dict[str, Any], configured: float) -> float:
+    """Poll period for a price-driven options loop: 1 s while the Kite WebSocket cache is healthy (a read
+    then costs no REST quota), else the configured period, so a dead socket can never flood Kite's
+    1 request/second lane. Never slower than configured."""
+    check = getattr(shared.get("broker"), "feed_healthy", None)
+    try:
+        if callable(check) and check():
+            return min(configured, FAST_POLL_SECONDS)
+    except Exception:  # noqa: BLE001 -- health is a hint; fall back to the configured period
+        pass
+    return configured
+
+
+async def _seller_desk_fast_exit_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
+    """Seller-desk price exits (target, stop, breakeven lock) every 5 s on websocket prices.
+
+    ``_seller_desk_loop`` only looks every ~5 minutes, so a profit target touched between two looks
+    was missed (a spread peaked just under its target on the 5-minute looks while the
+    live price had been well above it). Same rules and inputs as that sweep's price checks
+    (``SellerDesk.sweep_fast_exits``); delta breach and rolls stay on the 5-minute loop.
+    """
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    _IST = _ZI("Asia/Kolkata")
+    while not stop.is_set():
+        tick("_seller_desk_fast_exit_loop")
+        try:
+            seller = shared.get("seller_options")
+            broker = shared.get("broker")
+            desk = seller.get("desk") if seller else None
+            if desk is not None and broker is not None and desk.positions:
+                now = _dt.now(_IST)
+                if _options_desk_market_open(now):
+                    symbols = desk.open_leg_symbols()
+                    if symbols:
+                        price_fn = getattr(broker, "priority_ltp", None) or broker.get_ltp
+                        prices = await price_fn(symbols)
+                        await desk.sweep_fast_exits(today=now.date(), current_prices=prices)
+        except Exception as exc:  # noqa: BLE001 -- one bad tick must never end the loop
+            _opt_log.warning("seller_desk_fast_exit_tick_failed err=%s", exc)
+        await asyncio.sleep(5.0)
+
+
 async def _options_intraday_short_premium_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
     """options_intraday_short_premium (src/options/short_premium.py): fast loop, default every 10s, for the daily
     10:30 entry, the per-leg stop-loss and the 15:01 exit. The 5-minute _seller_desk_loop cannot
@@ -14398,7 +14458,7 @@ async def _options_intraday_short_premium_loop(shared: dict[str, Any], stop: asy
             await _short_premium.tick(shared, _dt.now(_IST))
         except Exception as exc:  # noqa: BLE001 -- one bad tick must never end the loop
             _opt_log.warning("options_intraday_short_premium_tick_failed err=%s", exc)
-        wait = max(1.0, poll)
+        wait = max(1.0, _feed_poll_seconds(shared, poll))
         try:
             # wake exactly on the next entry/exit time (+50 ms so now >= boundary), not up to poll late
             boundary = _short_premium.seconds_to_next_boundary(_dt.now(_IST))
@@ -14427,7 +14487,7 @@ async def _options_trend_call_buyer_loop(shared: dict[str, Any], stop: asyncio.E
             await _buyer.tick(shared, _dt.now(_IST))
         except Exception as exc:  # noqa: BLE001 -- one bad tick must never end the loop
             _opt_log.warning("options_trend_call_buyer_tick_failed err=%s", exc)
-        await asyncio.sleep(max(1.0, poll))
+        await asyncio.sleep(max(1.0, _feed_poll_seconds(shared, poll)))
 
 
 async def _options_exchange_stop_rescue_loop(shared: dict[str, Any], stop: asyncio.Event) -> None:
@@ -15185,6 +15245,31 @@ async def _run(paper_mode: bool) -> None:
     if live_brokers.get("flattrade") is not None:
         _flattrade_targets.append(live_brokers["flattrade"].set_access_token)
         _flattrade_stop_watchers.append(live_brokers["flattrade"])
+    # Kite WebSocket quote cache (src/market_data/kite_ticker.py), OFF unless market_data.kite_ws.enabled. ONE feed is
+    # shared by every Kite-credentialed object (broker, paper broker, router provider) so only one of the 3 sockets
+    # Kite allows per API key is used. Any fault leaves prices on REST exactly as before.
+    _kws_cfg = _cfg("global").get("market_data", {}).get("kite_ws", {})
+    if _kws_cfg.get("enabled") is True:
+        try:
+            _feed_holders: list[Any] = list(_kite_brokers)
+            _router_kite = _router.provider("kite") if _router is not None else None
+            if _router_kite is not None and hasattr(_router_kite, "start_feed"):
+                _feed_holders.append(_router_kite)
+            _feed_holders = list(
+                {id(b): b for b in _feed_holders if hasattr(b, "start_feed")}.values()
+            )
+            if _feed_holders:
+                await _feed_holders[0].start_feed(
+                    max_symbols=int(_kws_cfg.get("max_symbols", 1500)),
+                    mode=str(_kws_cfg.get("mode", "quote")),
+                )
+                _shared_feed = _feed_holders[0]._feed
+                if _shared_feed is not None:
+                    for _b in _feed_holders[1:]:
+                        _b._feed = _shared_feed
+                    _log.info("kite_ws_enabled holders=%d", len(_feed_holders))
+        except Exception as _kws_exc:  # noqa: BLE001 -- REST keeps serving prices
+            _log.warning("kite_ws_enable_failed err=%s", _kws_exc)
     _log.info(
         "segment_paper_mode_resolved",
         extra={
@@ -15262,6 +15347,9 @@ async def _run(paper_mode: bool) -> None:
         _log.critical("db_pool_init_failed", extra={"ctx": {"err": str(exc)}})
         db_pool = None
     trade_repo = TradeRepository(db_pool) if db_pool is not None else None
+    from src.analytics import exit_counterfactual as _exit_whatif
+
+    _exit_whatif.configure(db_pool)  # exit what-if recorder (record only); no pool = no-op
 
     # ── All other repositories ────────────────────────────────────────────────
     from src.db.repositories.fundamentals import FundamentalsRepository
@@ -15427,10 +15515,11 @@ async def _run(paper_mode: bool) -> None:
 
     # Per-strategy LLM gate policy (registry llm_gate_required / llm_originated). A
     # contradictory config raises here at boot rather than trading un-gated.
-    from src.llm.gate_policy import load_gate_policy
+    from src.llm.gate_policy import load_gate_policy, load_min_confidence
 
     _llm_gate_required, _llm_originated_strategies = load_gate_policy()
     crm_ctx.llm_gate_required = dict(_llm_gate_required)
+    crm_ctx.llm_min_confidence = load_min_confidence()
 
     crm_ctx.morning_open_block_minutes = _sessions.morning_open_block_minutes()
     crm_ctx.last_entry_by_str = f"{_sessions.last_entry_by():%H:%M}"
@@ -15913,6 +16002,7 @@ async def _run(paper_mode: bool) -> None:
         position_update_loop,
     )
     from src.reporting.sma445_band_daily import sma445_band_daily_loop
+    from src.reporting.trade_review import trade_review_loop
 
     _notifier = init_notifier(NotificationRepository(db_pool) if db_pool is not None else None)
     if _notifier is not None:
@@ -16697,6 +16787,7 @@ async def _run(paper_mode: bool) -> None:
         watched("_flattrade_stop_watchdog_loop", _flattrade_stop_watchdog_loop(_state, stop)),
         watched("_options_seller_vol_loop", _options_seller_vol_loop(_state, stop)),
         watched("_seller_desk_loop", _seller_desk_loop(_state, stop)),
+        watched("_seller_desk_fast_exit_loop", _seller_desk_fast_exit_loop(_state, stop)),
         watched(
             "_options_intraday_short_premium_loop",
             _options_intraday_short_premium_loop(_state, stop),
@@ -16713,6 +16804,7 @@ async def _run(paper_mode: bool) -> None:
             _options_conviction_calibration_loop(_state, stop),
         ),
         watched("sma445_band_daily_loop", sma445_band_daily_loop(_state, stop)),
+        watched("trade_review_loop", trade_review_loop(_state, stop)),
         watched("_price_feed_watchdog_loop", _price_feed_watchdog_loop(_state, stop)),
         watched(
             "_options_exchange_stop_rescue_loop",

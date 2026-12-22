@@ -1007,7 +1007,7 @@ async def test_sweep_position_manager_refreshes_stale_entry_delta_from_chain(
 
 
 async def _sweep_vertical(  # type: ignore[no-untyped-def]
-    monkeypatch, short_put_delta: float, *, tested: float = 0.50
+    monkeypatch, short_put_delta: float, *, tested: float = 0.50, repo=None
 ):
     from src.options import seller_desk as seller_desk_module
 
@@ -1024,7 +1024,7 @@ async def _sweep_vertical(  # type: ignore[no-untyped-def]
         },
     )
     chain = _adjustment_chain()
-    desk, executor = _desk(chain)
+    desk, executor = _desk(chain, repo=repo)
     pos = _bull_put_spread_position("OPT-2")
     # the fixture chain has no 23200 row, so the leg keeps the delta set here (the live delta of the short strike)
     pos.income_legs[0].delta = short_put_delta
@@ -1048,6 +1048,36 @@ async def test_single_leg_vertical_is_closed_once_its_short_strike_is_tested(
     desk, executor = await _sweep_vertical(monkeypatch, -0.55, tested=0.50)
     assert executor.rolled == []
     assert "OPT-2" not in desk.positions  # closed, not silently skipped
+
+
+async def test_single_leg_vertical_close_reason_is_plain_and_keeps_the_numbers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the reason used to read DELTA_BREACH_NO_UNTESTED_SIDE, which says nothing to an operator.
+    repo = _FakeRepo()
+    await _sweep_vertical(monkeypatch, -0.55, tested=0.50, repo=repo)
+    reason = repo.closed[0]["exit_reason"]
+    assert reason.startswith("DELTA_BREACH_CLOSE")
+    assert "NO_UNTESTED_SIDE" not in reason
+    assert "delta 0.55 > 0.50" in reason
+
+
+async def test_delta_breach_close_is_handed_to_the_whatif_recorder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.analytics import exit_counterfactual as wi
+
+    seen: list[wi.ExitEvent] = []
+    monkeypatch.setattr(wi, "register", seen.append)
+    await _sweep_vertical(monkeypatch, -0.55, tested=0.50)
+    assert len(seen) == 1
+    ev = seen[0]
+    assert ev.kind == "OPTIONS" and ev.reason.startswith("DELTA_BREACH_CLOSE")
+    assert {g["side"] for g in ev.legs} == {"BUY", "SELL"}  # both legs of the vertical
+    assert ev.context["breach_streak"] == 1  # first sweep in breach: unconfirmed
+    assert (
+        ev.horizon_end.date() >= ev.exited_at.date()
+    )  # not clock-dependent: the fixture expires "today"
 
 
 @pytest.mark.parametrize("delta", [-0.36, -0.46, -0.50])
@@ -1194,6 +1224,52 @@ async def test_sweep_books_a_credit_spread_at_half_the_credit_not_half_the_max_l
     assert "PROFIT_TARGET_HIT" in repo.closed[0]["exit_reason"]
 
 
+async def test_fast_sweep_books_the_target_without_the_chain() -> None:
+    # a target touched between two 5-minute sweeps was missed. The fast sweep runs the
+    # same price rules with no option chain at all.
+    repo = _FakeRepo()
+    desk, _ = _desk(_adjustment_chain(), repo=repo)
+    desk.positions["OPT-C"] = _bull_put_spread_position("OPT-C")
+    closed = await desk.sweep_fast_exits(
+        today=_TODAY, current_prices={"NFO:NIFTY23200PE": 0.0, "NFO:NIFTY22900PE": 70.0}
+    )
+    assert closed == ["OPT-C"]
+    assert "OPT-C" not in desk.positions
+    assert "PROFIT_TARGET_HIT" in repo.closed[0]["exit_reason"]
+
+
+async def test_fast_sweep_leaves_a_position_below_target_and_stop() -> None:
+    desk, executor = _desk(_adjustment_chain())
+    desk.positions["OPT-D"] = _bull_call_spread_position("OPT-D")
+    # long 300->200, short 120->60 => -1000 = 22% of debit: neither stop nor target
+    closed = await desk.sweep_fast_exits(
+        today=_TODAY, current_prices={"NFO:NIFTY23400CE": 200.0, "NFO:NIFTY23800CE": 60.0}
+    )
+    assert closed == []
+    assert "OPT-D" in desk.positions
+    assert executor.closed == []
+
+
+async def test_fast_sweep_skips_a_position_with_an_unpriced_leg() -> None:
+    desk, executor = _desk(_adjustment_chain())
+    desk.positions["OPT-C"] = _bull_put_spread_position("OPT-C")
+    # one leg unpriced: a blind mark must never close anything
+    closed = await desk.sweep_fast_exits(today=_TODAY, current_prices={"NFO:NIFTY23200PE": 0.0})
+    assert closed == []
+    assert "OPT-C" in desk.positions
+    assert executor.closed == []
+
+
+async def test_fast_sweep_after_slow_sweep_closed_it_is_a_no_op() -> None:
+    repo = _FakeRepo()
+    desk, _ = _desk(_adjustment_chain(), repo=repo)
+    desk.positions["OPT-C"] = _bull_put_spread_position("OPT-C")
+    prices = {"NFO:NIFTY23200PE": 0.0, "NFO:NIFTY22900PE": 70.0}
+    await _sweep(desk, prices, _adjustment_chain())
+    assert await desk.sweep_fast_exits(today=_TODAY, current_prices=prices) == []
+    assert len(repo.closed) == 1
+
+
 async def test_sweep_keeps_a_debit_spread_that_is_down_less_than_the_stop() -> None:
     chain = _adjustment_chain()
     desk, executor = _desk(chain)
@@ -1227,7 +1303,7 @@ async def test_sweep_does_not_treat_a_winning_debit_short_leg_as_a_delta_breach(
     # The delta-breach rule protects a CREDIT structure's short strike. In a debit
     # spread the short leg is the hedge: its delta rising means the spread is WINNING.
     # Once the delta refresh is live (it now reads the right chain) a rally would have
-    # closed the winner as DELTA_BREACH_NO_UNTESTED_SIDE.
+    # closed the winner as a DELTA_BREACH_CLOSE.
     from src.options import seller_desk as seller_desk_module
 
     monkeypatch.setattr(

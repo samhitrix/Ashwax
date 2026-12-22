@@ -30,6 +30,7 @@ TICKING = {
     "_options_structure_exit_loop",
     "_flattrade_stop_watchdog_loop",
     "_seller_desk_loop",
+    "_seller_desk_fast_exit_loop",
     "_options_intraday_short_premium_loop",
     "_options_trend_call_buyer_loop",
 }

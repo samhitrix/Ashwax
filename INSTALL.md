@@ -232,6 +232,13 @@ and raises it on the Alerts tab and on Telegram. During market hours the Watcher
 Put the keys in the project `.env`. A variable set only with `setx` for your own user is invisible to a
 service running as LocalSystem.
 
+**Restart after adding a key.** `.env` is read once, when AshwaX starts, so a key added while it is running
+is not seen until you restart (the service: `nssm restart AshwaX`). The dashboard's **LLM Models** card then
+re-checks every provider at **each start** (and again at 08:10 and 16:30), so after a restart it should turn
+from `NO_KEY` to `OK` within a minute or two. The card shows the *last check*, with its time; if that time is
+older than your restart, the restart did not happen. A provider line must be a real assignment: a leading `#`
+comments it out (for example `# GROQ_API_KEY=` is ignored until you remove the `#`).
+
 ## 8. Telegram alerts (optional)
 
 1. In Telegram, message **@BotFather** → `/newbot` → copy the token.
@@ -276,6 +283,44 @@ separately. Press `Ctrl+C` to stop everything cleanly.
 On the first start, AshwaX applies the migrations and begins backfilling market history. The
 backfill respects broker rate limits and can take a while. Strategies that need history stay
 idle until it finishes.
+
+### 10.1 Download the price history once (do this on a new install)
+
+The automatic startup backfill is deliberately **skipped on a weekday before 15:30** (it would
+compete with live trading for the broker's rate limit). It runs after the close, and the 16:00 end-of-day
+loop keeps it current. So if you install in the morning, or want everything ready now, run the
+downloader once. It needs the database (section 4) and a working broker login (section 6.4):
+
+```bash
+python -m src.market_data.ohlcv_downloader --universe nifty500
+```
+
+It is delta-aware, so it is safe to run again and only fetches what is missing. Use `--universe nifty50`
+for a quick first pass, or `--symbols INFY,TCS` for specific names. Plan for 15 to 40 minutes or more for
+the full Nifty 500 (the broker allows only a few requests a second). Run it while the market is closed.
+
+What you get is limited by the broker, not by AshwaX: daily and weekly candles reach back years
+(`ohlcv_history_years` in `config/global.json`, default 5), but intraday history is short, about 200 days of
+15-minute and 100 days of 5- and 10-minute candles. Older intraday data does not exist through the API, so
+it cannot be downloaded. Strategies need at least about 200 daily candles (200-day average) and 252 (relative
+strength), so wait for the daily download to finish before expecting signals. To check what you have:
+
+```sql
+SELECT timeframe, count(*) AS candles, min(ts)::date AS first_day, max(ts)::date AS last_day
+FROM ohlcv_candles GROUP BY timeframe ORDER BY timeframe;
+```
+
+If the `1d` last day is old or its count is small, check `logs/market_data.log` for `fetch failed` lines
+(usually an expired broker login) and run the downloader again.
+
+### 10.2 Kite WebSocket price feed
+
+With a Kite login, prices come from Kite's WebSocket feed while the socket is healthy and fall back to the
+normal REST call otherwise (`market_data.kite_ws.enabled` in `config/global.json`, shipped **on**; set it to
+`false` and restart to go back to REST only). Faster prices also drive the desk exit sweep (every 5 s), the
+1 s polling of the intraday short-premium and trend-call-buyer loops, and the dashboard price feed. It opens
+one Kite socket for the engine and one for the dashboard API (Kite allows 3 per key). Look for
+`kite_ws_stats` in the log (`ws_share`, `lag_p50_s`, `lag_p95_s`). It applies to Kite only.
 
 ## 11. Run as a Windows service (optional)
 
@@ -422,6 +467,7 @@ Then open <http://localhost:5173> and check:
 | `ConnectionResetError 10054` or `getaddrinfo failed` right after a gap in the log | Same cause: the network stack resets when Windows wakes. Section 11.4. |
 | Seller desk, expiry day, condor, breakout and LLM agents never trade; log says `g9_no_verdict`, `no_llm_provider` or `NO_KEY` | No LLM provider is configured. Add a key to `.env` (section 7) and restart. The strategies that do not need a key keep trading. |
 | `git pull`: "Your local changes would be overwritten" | You edited a tracked `config/*.json` file. Stash it, pull, pop it; `.env` is never involved. See section 15. |
+| LLM Models card still says `NO_KEY` after you added a key | Restart AshwaX (keys are read at start), make sure the line in `.env` has no leading `#`, and check the card's "Last check" time is after the restart. Section 7. |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |
@@ -459,13 +505,15 @@ Copy-Item config ..\ashwax-config.backup -Recurse
 # 3. See what you changed locally (empty output = nothing, the pull is trivial)
 git status --short
 
-# 4a. Nothing changed locally:
+# 4a. Nothing changed locally: this ONE command downloads and applies the new version
 git pull --ff-only
 
-# 4b. You edited config files: set them aside, pull, put them back
-git stash push -m "my settings" -- config
-git pull --ff-only
-git stash pop                         # conflict in a file? see the note below
+# 4b. You edited files in config\: the pull is still the same command (git pull --ff-only).
+#     The stash only parks your edits so the pull cannot collide with them, then restores them.
+#     ("my settings" is just a label for the stash; it changes nothing.)
+git stash push -m "my settings" -- config     # park your config edits
+git pull --ff-only                            # <- this is the line that updates your files
+git stash pop                                 # restore your edits (conflict? see the note below)
 
 # 5. Install what the new version needs
 pip install -r requirements.txt       # as Administrator with the service's Python if you run the service (see 11.2)

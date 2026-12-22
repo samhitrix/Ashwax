@@ -125,7 +125,7 @@ def test_the_ticking_loops_map_to_loop_stale() -> None:
     mapped = {n for n, e in _RAW["loop"].items() if _ids(e) == ["live.loop_stale"]}
     expected = {n.split("[")[0] for n in mapped}
     assert expected == set(cfg.loops)
-    assert len(mapped) == 14
+    assert len(mapped) == 15
     assert all(_ids(e) in ([], ["live.loop_stale"]) for e in _RAW["loop"].values())
 
 
@@ -171,7 +171,7 @@ def test_loop_dead_wording_stays_true_when_that_check_is_off() -> None:
         for n, e in _RAW["loop"].items()
         if "not_watched" in e and n not in _STARTUP_ONLY | _LONG_RUNNING_ONE_SHOT
     ]
-    assert len(plain) == 40
+    assert len(plain) == 41
     for n in plain:
         r = _RAW["loop"][n]["not_watched"]
         assert "live.loop_dead only while that check is enabled" in r, n

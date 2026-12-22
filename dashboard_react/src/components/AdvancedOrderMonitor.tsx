@@ -15,6 +15,7 @@ import {
 import { useAdvancedStore } from '../store/advancedStore';
 import { useModeFilterStore } from '../store/modeFilterStore';
 import { ModeToggle } from './ModeToggle';
+import { EquityKillSwitch, type KillRow } from './EquityKillSwitch';
 import { cn } from '../utils/cn';
 import { pnlClass } from './options/format';
 import { format, formatDistanceToNow } from 'date-fns';
@@ -22,6 +23,9 @@ import { format, formatDistanceToNow } from 'date-fns';
 const sym = (s: string) => s.split(':').pop();
 /** Signed rupees, 2 dp: "+₹12.50" / "−₹12.50". */
 const signed = (n: number) => `${n >= 0 ? '+' : '−'}₹${Math.abs(n).toFixed(2)}`;
+/** `part` as a % of `base` ("-0.4%", or "6.0%" unsigned); "—" when the base is unusable. */
+const pctText = (part: number, base: number, signedOut = true) =>
+  base > 0 ? `${signedOut && part > 0 ? '+' : ''}${((part / base) * 100).toFixed(1)}%` : '—';
 const dateTime = (iso: string) =>
   iso ? new Date(iso).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) : '-';
 
@@ -75,6 +79,17 @@ export function AdvancedOrderMonitor() {
     ? Math.round((closedWins / closedPositions.length) * 100)
     : 0;
 
+  // Kill switch list: every open agent position (intraday + swing), whatever the mode filter -- ticks pick the scope.
+  // Swing rows win on a shared trade id; broker positions the agent did not open have no trade id and are excluded.
+  const killRows: KillRow[] = [
+    ...allSwingPositions
+      .filter((p) => p.tradeId && !p.exitTime)
+      .map((p) => ({ tradeId: p.tradeId, symbol: sym(p.symbol) ?? p.symbol, strategy: p.strategyName, paper: p.paper, kind: 'SWING' as const, pnl: p.pnl ?? 0 })),
+    ...allOpenPositions
+      .filter((p) => p.tradeId && !p.external)
+      .map((p) => ({ tradeId: p.tradeId, symbol: sym(p.symbol) ?? p.symbol, strategy: p.strategy, paper: p.paper, kind: 'INTRADAY' as const, pnl: p.pnl })),
+  ].filter((r, i, a) => a.findIndex((x) => x.tradeId === r.tradeId) === i);
+
   const activeBreaches = breachEvents.filter((e) => !e.resolvedAt);
   const resolvedBreaches = breachEvents.filter((e) => e.resolvedAt);
 
@@ -87,6 +102,7 @@ export function AdvancedOrderMonitor() {
           <p className="text-gray-400">Real-time order tracking with auto-actions</p>
         </div>
         <div className="flex items-center gap-3">
+          <EquityKillSwitch rows={killRows} />
           <ModeToggle />
           <div className={cn(
             'flex items-center gap-2 px-4 py-2 rounded-full text-sm font-medium',
@@ -373,12 +389,14 @@ export function AdvancedOrderMonitor() {
                       </td>
                       <td className="p-3 text-right font-mono text-red-400">
                         {p.stopLoss ? `₹${p.stopLoss.toFixed(2)}` : '—'}
+                        {p.stopLoss ? <span className="text-red-300"> ({pctText(Math.abs(p.stopLoss - p.entryPrice), p.entryPrice, false)})</span> : null}
                       </td>
                       <td className={cn(
                         'p-3 text-right font-mono',
                         p.pnl >= 0 ? 'text-green-400' : 'text-red-400'
                       )}>
                         {p.pnl >= 0 ? '+' : ''}₹{p.pnl.toFixed(2)}
+                        <span className="opacity-80"> ({pctText(p.pnl, p.entryPrice * p.quantity)})</span>
                       </td>
                       <td className="p-3 text-xs text-gray-200">{p.strategy || '—'}</td>
                       <td className="p-3 text-sm text-gray-200">
@@ -452,6 +470,7 @@ export function AdvancedOrderMonitor() {
                           : 'Whole trade (all exits)'}
                       >
                         {signed(grossPnl(p))}
+                        <span className="opacity-80"> ({pctText(grossPnl(p), p.entryPrice * p.quantity)})</span>
                       </td>
                     </tr>
                   ))}

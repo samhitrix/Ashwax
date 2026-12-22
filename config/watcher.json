@@ -153,6 +153,9 @@
     },
     "_options_trend_call_buyer_loop": {
       "max_gap_s": 90
+    },
+    "_seller_desk_fast_exit_loop": {
+      "max_gap_s": 60
     }
   }
 }

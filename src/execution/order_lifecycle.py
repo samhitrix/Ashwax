@@ -2057,6 +2057,48 @@ class OrderMonitor:
             )
         except Exception as exc:
             _LOG.warning("real_pnl_failed symbol=%s err=%s", pos.symbol, exc)
+        self._register_whatif(pos, exit_price, reason)
+
+    def _register_whatif(self, pos: MonitoredPosition, exit_price: float, reason: str) -> None:
+        """Hand this exit to the what-if recorder (src/analytics/exit_counterfactual.py): record only, never raises.
+        Covers the shares this exit closed (``pos.quantity``); earlier partial slices are their own history."""
+        try:
+            from src.analytics import exit_counterfactual as wi
+
+            now = datetime.now(_IST)
+            legs = [
+                {
+                    "symbol": pos.symbol,
+                    "side": pos.direction.upper(),
+                    "qty": pos.quantity,
+                    "entry_px": pos.fill_price,
+                    "exit_px": exit_price,
+                }
+            ]
+            wi.register(
+                wi.ExitEvent(
+                    event_id=wi.make_event_id(pos.agent_trade_id, legs, now),
+                    kind="EQUITY",
+                    position_id=pos.agent_trade_id,
+                    strategy=pos.strategy_name or "",
+                    is_paper=self._is_paper,
+                    reason=reason,
+                    exited_at=now,
+                    horizon_end=wi.horizon_end_for(
+                        "EQUITY", intraday=(pos.product or "").upper() == "MIS", exited_at=now
+                    ),
+                    legs=legs,
+                    context={
+                        "product": pos.product,
+                        "partial_qty_booked": pos.partial_qty_booked,
+                        "initial_sl": pos.initial_sl,
+                        "current_sl": pos.current_sl,
+                        "current_target": pos.current_target,
+                    },
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 -- the recorder must never touch a trade
+            _LOG.warning("exit_whatif_register_failed tid=%s err=%s", pos.agent_trade_id, exc)
 
     async def cycle(self) -> list[dict[str, object]]:
         """

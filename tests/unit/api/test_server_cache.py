@@ -121,6 +121,7 @@ async def test_positions_external_flag(monkeypatch):
             [
                 {
                     "symbol": "RELIANCE",
+                    "agent_trade_id": "T-X1",
                     "strategy_name": "",
                     "initial_sl": None,
                     "current_sl": None,
@@ -153,6 +154,7 @@ class _FakePositionsPoolPaperOnly:
                 "quantity": 10,
                 "fill_price": 100.0,
                 "entry_timestamp": None,
+                "agent_trade_id": "T-X2",
                 "strategy_name": "llm_intraday_agent",
                 "initial_sl": 110.0,
                 "current_sl": 110.0,

@@ -113,6 +113,10 @@ class KiteAuth:
         self._kite.set_access_token(token)
 
     @property
+    def api_key(self) -> str:
+        return self._api_key
+
+    @property
     def kite(self) -> KiteConnect:
         """Expose the configured KiteConnect instance for the adapter."""
         return self._kite

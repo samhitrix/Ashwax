@@ -119,6 +119,17 @@ async def _startup() -> None:
     except Exception as exc:
         _log.warning("api_db_pool_failed err=%s — falling back to JSON logs", exc)
         _db_pool = None
+    # Own Kite WebSocket quote cache for dashboard prices (market_data.kite_ws, same switch as the
+    # orchestrator). Background task: loading the instrument dump must not delay API startup; any
+    # fault leaves prices on REST.
+    try:
+        _kws = json.loads((_config_dir() / "global.json").read_text(encoding="utf-8")).get(
+            "market_data", {}
+        ).get("kite_ws", {})
+        if isinstance(_kws, dict) and _kws.get("enabled") is True and _kite_configured():
+            asyncio.create_task(_access().start_feed(_kws))
+    except Exception as exc:  # noqa: BLE001
+        _log.warning("api_kite_feed_config_failed err=%s", exc)
     # Records the Overview's Intraday P&L curve through the session, so it survives restarts.
     global _pnl_curve_task
     from src.api import pnl_curve
@@ -942,7 +953,8 @@ async def _overlay_live_ltp(data: Any) -> None:
         return
     keys = {f"{p.get('exchange') or 'NSE'}:{p['tradingsymbol']}" for p in rows}
     try:
-        quotes = await asyncio.to_thread(_kite().ltp, sorted(keys))
+        # Through the router: WebSocket cache first when healthy, REST (Kite) otherwise.
+        quotes = await _access().ltp(sorted(keys))
     except Exception:
         return
     for p in rows:
@@ -974,6 +986,13 @@ async def _open_live_option_legs() -> dict[str, str]:
         _log.warning("open_option_legs_read_failed err=%s", exc)
         return {}
     return out
+
+
+def _target_is_placeholder(strategy_name: Any) -> bool:
+    """True when the stored target of ``strategy_name`` is a never-firing placeholder (display only)."""
+    from src.orchestrator import PLACEHOLDER_TARGET_STRATEGIES
+
+    return (strategy_name or "") in PLACEHOLDER_TARGET_STRATEGIES
 
 
 @app.get("/api/positions")
@@ -1015,7 +1034,7 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
     if _db_pool is not None:
         try:
             rows = await _db_pool.fetch(
-                "SELECT DISTINCT ON (symbol) symbol, strategy_name, initial_sl, current_sl, "
+                "SELECT DISTINCT ON (symbol) symbol, agent_trade_id, strategy_name, initial_sl, current_sl, "
                 "initial_target, current_target, entry_timestamp FROM trades "
                 "WHERE order_state NOT IN ('CLOSED','REJECTED','CANCELLED','TIMED_OUT') "
                 # A symbol can have more than one open `trades` row (e.g. two strategies
@@ -1050,6 +1069,7 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
                     )
                     if _trade is not None:
                         _p["strategy"] = _trade["strategy_name"] or ""
+                        _p["trade_id"] = _trade["agent_trade_id"]
                         _p["initial_sl"] = (
                             float(_trade["initial_sl"])
                             if _trade["initial_sl"] is not None
@@ -1068,6 +1088,7 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
                         _p["current_target"] = (
                             float(_trade["current_target"])
                             if _trade["current_target"] is not None
+                            and not _target_is_placeholder(_trade["strategy_name"])
                             else None
                         )
                         _p["entry_time"] = (
@@ -1079,7 +1100,7 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
         try:
             prows = await _db_pool.fetch(
                 "SELECT symbol, exchange, direction, quantity, fill_price, entry_timestamp, "
-                "strategy_name, initial_sl, current_sl, initial_target, current_target "
+                "agent_trade_id, strategy_name, initial_sl, current_sl, initial_target, current_target "
                 "FROM paper_trades WHERE order_state NOT IN "
                 "('CLOSED','REJECTED','CANCELLED','TIMED_OUT') AND fill_price IS NOT NULL "
                 # Intraday (MIS) only — CNC swing holds have their own /api/swing_positions
@@ -1112,6 +1133,7 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
                             "paper": True,
                             "entry_time": str(r["entry_timestamp"]) if r["entry_timestamp"] else "",
                             "strategy": r["strategy_name"] or "",
+                            "trade_id": r["agent_trade_id"],
                             "initial_sl": float(r["initial_sl"])
                             if r["initial_sl"] is not None
                             else None,
@@ -1123,6 +1145,7 @@ async def get_positions(mode: str = "all") -> dict[str, Any]:
                             else None,
                             "current_target": float(r["current_target"])
                             if r["current_target"] is not None
+                            and not _target_is_placeholder(r["strategy_name"])
                             else None,
                         }
                     )
@@ -3685,6 +3708,54 @@ async def post_force_exit(agent_trade_id: str) -> dict[str, Any]:
     return {"id": str(row["id"]), "status": "PENDING", "queued": True}
 
 
+@app.post("/api/positions/kill_switch")
+async def post_equity_kill_switch(body: dict[str, Any]) -> dict[str, Any]:
+    """EQUITY KILL SWITCH: body {tradeIds: [...], confirm: "EXIT"}. Queues one MARKET_EXIT per ticked open agent
+    trade (intraday + swing, paper + live) on the same command channel as the Market Exit button; the orchestrator
+    monitor loop executes them within ~2 s. Close only -- no entry pause (src/execution/equity_kill_switch.py)."""
+    if _db_pool is None:
+        raise HTTPException(status_code=503, detail="db_unavailable")
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo as _ZI
+
+    from src.execution.equity_kill_switch import validate_request
+    from src.market import sessions as _ks_sessions
+
+    open_ids: set[str] = set()
+    for table in ("trades", "paper_trades"):
+        rows = await _db_pool.fetch(
+            f"SELECT agent_trade_id FROM {table} "  # noqa: S608 -- fixed names, no user input
+            "WHERE order_state NOT IN ('CLOSED','REJECTED','CANCELLED','TIMED_OUT') "
+            "AND fill_price IS NOT NULL"
+        )
+        open_ids.update(r["agent_trade_id"] for r in rows)
+    try:
+        ids = validate_request(
+            body.get("tradeIds"),
+            body.get("confirm"),
+            open_ids,
+            in_session=_ks_sessions.is_regular_session(_dt.now(_ZI("Asia/Kolkata"))),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    results: dict[str, str] = {}
+    for tid in ids:
+        if await _db_pool.fetchrow(
+            "SELECT id FROM manual_order_actions "
+            "WHERE agent_trade_id = $1 AND action = 'MARKET_EXIT' AND status = 'PENDING'",
+            tid,
+        ):
+            results[tid] = "already_pending"
+            continue
+        await _db_pool.execute(
+            "INSERT INTO manual_order_actions (agent_trade_id, action) VALUES ($1, 'MARKET_EXIT')",
+            tid,
+        )
+        results[tid] = "queued"
+    _log.warning("equity_kill_switch_pressed trades=%s results=%s", ids, results)
+    return {"tradeIds": ids, "results": results}
+
+
 @app.get("/api/external_positions")
 async def get_external_positions() -> list[dict[str, Any]]:
     """Broker positions this agent did not open (external_positions, migration 074)."""
@@ -4181,8 +4252,11 @@ def _closed_option_legs(raw_legs: Any) -> list[dict[str, Any]]:
     return [c for c in legs.get("closed", []) if c.get("exit_premium") is not None]
 
 
-def _closed_leg_rows(raw_legs: Any) -> tuple[list[dict[str, Any]], float]:
-    """(per-leg rows, their realized P&L in rupees) for the legs closed before the position itself."""
+def _closed_leg_rows(
+    raw_legs: Any, ltp: dict[str, Any] | None = None
+) -> tuple[list[dict[str, Any]], float]:
+    """(per-leg rows, their realized P&L in rupees) for the legs closed before the position itself.
+    `ltp` (optional, Kite-shaped quotes) fills each row's market price now -- display only."""
     rows: list[dict[str, Any]] = []
     total = 0.0
     for c in _closed_option_legs(raw_legs):
@@ -4201,7 +4275,11 @@ def _closed_leg_rows(raw_legs: Any) -> tuple[list[dict[str, Any]], float]:
                 "lots": int(c.get("lots") or 0),
                 "lotSize": int(c.get("lot_size") or 0),
                 "premium": premium,
-                "ltp": None,
+                "ltp": (
+                    float(tick["last_price"])
+                    if ltp and (tick := ltp.get(c.get("tradingsymbol"))) and "last_price" in tick
+                    else None
+                ),
                 "exitPremium": exit_px,
                 "pnl": pnl,
                 "state": "CLOSED",
@@ -4311,6 +4389,33 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
         for leg in _flat_option_legs(r["legs"])
         if leg.get("tradingsymbol")
     }
+    # Closed cards show the market price now next to the exit fill, so the legs of
+    # positions closed today are priced too (view only: never feeds any P&L figure).
+    if closed == "today":
+        from zoneinfo import ZoneInfo as _ZI_closed
+
+        _ist = _ZI_closed("Asia/Kolkata")
+        _today_ist = datetime.now(_ist).date()
+        for r in rows:
+            if r["status"] != "OPEN" and r["closed_at"] is not None:
+                if r["closed_at"].astimezone(_ist).date() == _today_ist:
+                    all_syms |= {
+                        leg["tradingsymbol"]
+                        for leg in (
+                            *_flat_option_legs(r["legs"]),
+                            *_closed_option_legs(r["legs"]),
+                        )
+                        if leg.get("tradingsymbol")
+                    }
+    # A leg stopped out earlier in the day stays on its position's card (state CLOSED), so its price
+    # now is wanted for every position shown, open ones included.
+    for r in rows:
+        if r["status"] == "OPEN":
+            all_syms |= {
+                leg["tradingsymbol"]
+                for leg in _closed_option_legs(r["legs"])
+                if leg.get("tradingsymbol")
+            }
     spot_syms = {index_spot_quote_symbol(str(r["underlying"]).split(":")[-1]) for r in open_rows}
     all_syms |= spot_syms
     ltp: dict[str, Any] = {}
@@ -4371,6 +4476,9 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
                 current = float(tick["last_price"]) if tick else None
             elif exit_px is not None:
                 current = float(exit_px)
+            # Market price now, shown beside the exit on closed cards (display only).
+            _tick_now = ltp.get(leg.get("tradingsymbol"))
+            ltp_now: float | None = float(_tick_now["last_price"]) if _tick_now else None
             leg_pnl: float | None = None
             if current is not None:
                 # BUY (long) leg gains as price rises; SELL (short) leg gains
@@ -4388,7 +4496,7 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
                     "direction": leg.get("direction", ""),
                     "lots": int(leg.get("lots") or 0),
                     "premium": premium,
-                    "ltp": current if is_open else None,
+                    "ltp": current if is_open else ltp_now,
                     "exitPremium": float(exit_px) if exit_px is not None else None,
                     "pnl": leg_pnl,
                     "state": "OPEN" if is_open else "CLOSED",
@@ -4396,7 +4504,7 @@ async def get_options_positions(closed: str = "all") -> list[dict[str, Any]]:
             )
         # Legs stopped out earlier while the position stays open: shown (state CLOSED) and their
         # realized P&L counted as BOOKED, so Total = booked + live and nothing disappears.
-        closed_leg_rows, closed_legs_pnl = _closed_leg_rows(r["legs"])
+        closed_leg_rows, closed_legs_pnl = _closed_leg_rows(r["legs"], ltp)
         leg_out.extend(closed_leg_rows)
 
         expiry: date | None = r["expiry"]
@@ -5149,6 +5257,6 @@ async def websocket_ltp(ws: WebSocket) -> None:
                 await ws.send_json({"type": "ltp", "data": ltp})
             except Exception as exc:
                 await ws.send_json({"type": "error", "message": str(exc)})
-            await asyncio.sleep(2)
+            await asyncio.sleep(1)
     except WebSocketDisconnect:
         pass

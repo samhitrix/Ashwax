@@ -443,6 +443,9 @@ class CRMContext:
     # A strategy mapped True may NOT pass G9 without a genuine LLM verdict — paper or live,
     # even when the sanity watchdog has bypassed the gate. Unlisted names = not required.
     llm_gate_required: dict[str, bool] = field(default_factory=dict)
+    # strategies_registry.json llm_min_confidence: per-strategy G9 floor, ENFORCED even for a
+    # paper own-book strategy (src/llm/gate_policy.py parse_min_confidence). Unlisted = none.
+    llm_min_confidence: dict[str, float] = field(default_factory=dict)
 
     # earlier — strategies expectancy_loop paused for failing ~90%+ of the time
     # (win rate <=10% over the last 20 trades). Checked in G6 so ALL entry paths
@@ -1652,10 +1655,14 @@ class CentralRiskManager:
                     f"{signal.meta.get('llm_reason') or 'no provider answered'}",
                 )
             return GateResult("G9", GateDecision.PASS, "[no-verdict] LLM gate not required")
+        strategy_floor = ctx.llm_min_confidence.get(registry_name_of(signal), 0.0)
         # A paper intraday own book is a forward test of a frozen rule: a verdict that blocks
-        # trades would measure a different strategy. The verdict is recorded, not enforced.
+        # trades would measure a different strategy. The verdict is recorded, not enforced --
+        # unless the registry sets llm_min_confidence for it (owner decision: the
+        # blocked picks stay in the journal, so the would-be book still measures the rule).
         if (
             not required
+            and not strategy_floor
             and segment_of(signal) == "intraday"
             and paper_own_book_cap(signal, ctx) > 0
         ):
@@ -1675,7 +1682,9 @@ class CentralRiskManager:
         # Block when confidence is too low: the higher of the global floor and any
         # calibration-raised per-strategy threshold.
         floor = max(
-            ctx.g9_min_confidence, ctx.calibration_thresholds.get(signal.strategy_name, 0.0)
+            ctx.g9_min_confidence,
+            ctx.calibration_thresholds.get(signal.strategy_name, 0.0),
+            strategy_floor,
         )
         llm_conf = float(signal.meta.get("llm_confidence", 1.0))
         if llm_conf < floor:

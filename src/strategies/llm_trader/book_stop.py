@@ -21,7 +21,12 @@ from . import vol_fade_runner as vfr
 
 _log = logging.getLogger(__name__)
 
-JOURNAL = Path(__file__).resolve().parents[3] / "data" / "research" / "llm_trader_vol_fade_book_stop.jsonl"
+JOURNAL = (
+    Path(__file__).resolve().parents[3]
+    / "data"
+    / "research"
+    / "llm_trader_vol_fade_book_stop.jsonl"
+)
 FIRST_MARK = "11:35"  # the tested entry clock; nothing is marked before it
 LAST_MARK = "15:10"  # MIS square-off; the day summary is written after it
 
@@ -104,7 +109,15 @@ async def record_tick(
     if st.get("day") != day:
         seen, done = _journal_state(day, journal)
         st.clear()
-        st.update(day=day, seen=seen, done=done, legs=_today_legs(day, vf_journal), exit={}, worst=0.0, cross={})
+        st.update(
+            day=day,
+            seen=seen,
+            done=done,
+            legs=_today_legs(day, vf_journal),
+            exit={},
+            worst=0.0,
+            cross={},
+        )
     if st["done"] or not st["legs"]:
         return
     repo, broker = shared.get("trade_repo"), shared.get("broker")
@@ -143,12 +156,18 @@ async def record_tick(
                 "threshold_pct": t,
                 "book_mark_pct": round(mark, 3),
                 "legs": [
-                    {"sym": g["sym"], "fill": g["fill"], "px": g["px"], "closed": g["closed"]} for g in legs
+                    {"sym": g["sym"], "fill": g["fill"], "px": g["px"], "closed": g["closed"]}
+                    for g in legs
                 ],
                 "open_spread_pct": spreads,
             },
         )
-        _log.warning("vol_fade_book_stop_RECORD day=%s threshold=%.1f mark=%.2f (no order sent)", day, t, mark)
+        _log.warning(
+            "vol_fade_book_stop_RECORD day=%s threshold=%.1f mark=%.2f (no order sent)",
+            day,
+            t,
+            mark,
+        )
     if hhmm >= LAST_MARK and not open_syms:
         _append(
             journal,
@@ -159,7 +178,8 @@ async def record_tick(
                 "final_mark_pct": round(mark, 3),
                 "worst_mark_pct": round(st["worst"], 3),
                 "stop_benefit_pct": {
-                    str(t): round(stop_benefit_pct(m, mark), 3) for t, m in sorted(st["cross"].items())
+                    str(t): round(stop_benefit_pct(m, mark), 3)
+                    for t, m in sorted(st["cross"].items())
                 },
             },
         )

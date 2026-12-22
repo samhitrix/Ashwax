@@ -83,6 +83,12 @@
     "failover": {
       "max_consecutive_failures": 3,
       "cooldown_seconds": 300
+    },
+    "kite_ws": {
+      "_note": "Kite WebSocket quote cache (src/market_data/kite_ticker.py). enabled false = every price is a REST ltp call (1 request/second lane), as before. true = KiteAdapter.get_ltp / priority_ltp answer from the pushed feed when the socket is healthy (a tick of ANY subscribed instrument in the last 5 s) and the symbol is subscribed, else the same REST call. Disconnect clears the cache. Needs an orchestrator restart. max_symbols stays below Kite's 3000 per connection. mode: quote (adds the exchange timestamp so lag is measurable) or ltp (smallest packets). Look for kite_ws_stats in the log: ws_share, lag_p50_s, lag_p95_s.",
+      "enabled": true,
+      "max_symbols": 1500,
+      "mode": "quote"
     }
   },
   "llm": {
@@ -204,8 +210,8 @@
     },
     "trade_gate_timeout_seconds": 3,
     "health_probe": {
-      "startup_min_interval_minutes": 240,
-      "_note": "Details removed from the public copy."
+      "startup_min_interval_minutes": 0,
+      "_note": "LLM provider availability probe (pings every configured provider/model). Scheduled: morning + evening slots (market_hours.json schedules.llm_health_morning / _evening). Boot probe: runs on EVERY start (0 = never skipped), so a key added before a restart is checked at once. A value above 0 skips it when a probe completed that many minutes ago. The launcher's hang-restart limit (3 per hour) is what prevents a restart storm. There is no periodic 5-minute probe."
     },
     "usage_guard": {
       "alert_purposes": [
@@ -281,7 +287,17 @@
     "max_stop_pct": 8.0,
     "fallback_atr_pct": 4.0,
     "far_target_pct": 50.0,
-    "_note": "Details removed from the public copy."
+    "_note": "Details removed from the public copy.",
+    "book_stop": {
+      "mode": "record",
+      "thresholds_pct": [
+        1.0,
+        1.5,
+        2.0,
+        3.0
+      ]
+    },
+    "_book_stop_note": "Details removed from the public copy."
   },
   "llm_intraday": {
     "enabled": true,

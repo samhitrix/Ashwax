@@ -153,7 +153,8 @@
       "min_quality_score": 65,
       "execution_mode": "paper",
       "broker": "paper",
-      "_note": "Details removed from the public copy."
+      "_note": "Details removed from the public copy.",
+      "llm_min_confidence": 0.45
     },
     {
       "name": "llm_trader_vol_fade",
@@ -164,7 +165,8 @@
       "llm_gate_required": false,
       "execution_mode": "paper",
       "broker": "paper",
-      "_note": "Details removed from the public copy."
+      "_note": "Details removed from the public copy.",
+      "llm_min_confidence": 0.45
     },
     {
       "name": "sma445_band_portfolio",

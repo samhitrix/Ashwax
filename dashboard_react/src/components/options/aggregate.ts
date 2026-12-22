@@ -43,6 +43,8 @@ export interface StrategyGroup {
   key: string;
   name: string;
   isPaper: boolean;
+  /** OPEN when at least one position of the strategy is still open, else CLOSED. */
+  status: 'OPEN' | 'CLOSED';
   underlyings: string;
   structures: string;
   positions: ViewPosition[];
@@ -78,6 +80,7 @@ export function groupByStrategy(views: ViewPosition[]): StrategyGroup[] {
       key,
       name: first.registryStrategy ?? first.strategy,
       isPaper: first.isPaper,
+      status: open.length > 0 ? 'OPEN' : 'CLOSED',
       // Underlyings with an open position; a fully closed strategy falls back to what it traded today.
       underlyings: [...new Set((open.length ? open : positions).map((p) => rootOf(p.underlying)))].join(', '),
       structures: [...new Set(positions.map((p) => p.strategy))].join(', '),

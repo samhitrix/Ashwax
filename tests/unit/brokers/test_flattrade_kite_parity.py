@@ -10,7 +10,9 @@ from src.brokers.adapters.flattrade.symbols import SCRIP_MASTER_FILES
 from src.brokers.adapters.kite.adapter import KiteAdapter
 
 # Kite-only by design: the engine uses it only if present and otherwise calls get_ltp.
-_OPTIONAL = {"priority_ltp"}
+# start_feed: Kite's WebSocket quote cache (src/market_data/kite_ticker.py); Flattrade has no tick feed wired.
+# feed_healthy: True while that socket serves; callers use getattr, a broker without a feed is simply "not healthy".
+_OPTIONAL = {"priority_ltp", "start_feed", "feed_healthy"}
 
 
 def _public(cls: type) -> set[str]:

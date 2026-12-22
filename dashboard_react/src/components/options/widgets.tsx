@@ -15,6 +15,19 @@ export function ModeBadge({ isPaper }: { isPaper: boolean }) {
   );
 }
 
+export function StatusBadge({ status }: { status: 'OPEN' | 'CLOSED' }) {
+  return (
+    <span
+      className={cn(
+        'inline-block px-2 py-0.5 rounded text-[11px] font-bold whitespace-nowrap',
+        status === 'OPEN' ? 'text-green-400 bg-green-500/15' : 'text-gray-400 bg-gray-500/15'
+      )}
+    >
+      {status}
+    </span>
+  );
+}
+
 export function ProductBadge({ product }: { product?: 'MIS' | 'NRML' }) {
   if (!product) return null;
   return (
@@ -34,7 +47,7 @@ export function ProductBadge({ product }: { product?: 'MIS' | 'NRML' }) {
 export function PnlSummaryCard({ s }: { s: PnlSummary }) {
   const cell = (label: string, v: number | null) => (
     <div className="min-w-0">
-      <div className="text-xs text-gray-500">{label}</div>
+      <div className="text-xs text-gray-400">{label}</div>
       <div className={cn('text-lg font-semibold tabular-nums mt-1 truncate', pnlClass(v))}>{fmtSigned(v)}</div>
     </div>
   );
@@ -49,7 +62,7 @@ export function PnlSummaryCard({ s }: { s: PnlSummary }) {
 
 export function ClosedToggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <label className="flex items-center gap-2.5 text-sm text-gray-300 cursor-pointer select-none min-h-[44px]">
+    <label className="flex items-center gap-2.5 text-sm text-gray-100 cursor-pointer select-none min-h-[44px]">
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="w-[18px] h-[18px] accent-blue-500" />
       Closed positions
     </label>

@@ -38,7 +38,6 @@ from src.options.structure_builder import leg_from_chain_row
 if TYPE_CHECKING:
     from src.options.nfo_chain import OptionChain
     from src.options.seller_desk import OpenPosition, SellerDesk
-    from src.options.structure_selector import OptionLeg
 
 BUYER_TYPE = "options_trend_call_buyer"
 _IST = ZoneInfo("Asia/Kolkata")
@@ -104,10 +103,14 @@ def parse_cfg(block: dict[str, Any]) -> BuyerCfg | None:
 
     lots = int(block.get("lots", 2))
     if lots < 2:
-        raise ValueError("lots must be >= 2 (operator rule: every options strategy trades at least 2 lots)")
+        raise ValueError(
+            "lots must be >= 2 (operator rule: every options strategy trades at least 2 lots)"
+        )
     return BuyerCfg(
         registry_name=str(block.get("registry_name", BUYER_TYPE)),
-        underlyings=tuple(str(u).upper() for u in block.get("underlyings", ["NIFTY", "BANKNIFTY", "SENSEX"])),
+        underlyings=tuple(
+            str(u).upper() for u in block.get("underlyings", ["NIFTY", "BANKNIFTY", "SENSEX"])
+        ),
         lots=lots,
         premium_pct=float(block.get("premium_pct", 1.0)),
         st_period=int(block.get("supertrend_period", 10)),
@@ -150,7 +153,10 @@ def signals(bars: pd.DataFrame, cfg: BuyerCfg) -> pd.DataFrame:
         st[i] = 1 if cl[i] > ub[i - 1] else -1 if cl[i] < lb[i - 1] else st[i - 1]
     d = c.diff()
     a = 1 / cfg.rsi_period
-    rs = d.clip(lower=0).ewm(alpha=a, adjust=False).mean() / (-d.clip(upper=0)).ewm(alpha=a, adjust=False).mean()
+    rs = (
+        d.clip(lower=0).ewm(alpha=a, adjust=False).mean()
+        / (-d.clip(upper=0)).ewm(alpha=a, adjust=False).mean()
+    )
     rsi = 100 - 100 / (1 + rs)
     ma, sd = c.rolling(cfg.bb_period).mean(), c.rolling(cfg.bb_period).std(ddof=0)
     day = bars.index.normalize()
@@ -160,7 +166,9 @@ def signals(bars: pd.DataFrame, cfg: BuyerCfg) -> pd.DataFrame:
     band = (ma + cfg.bb_sd * sd).to_numpy()
     rsi_v = rsi.to_numpy()
     buy = up & (rsi_v > cfg.rsi_above) & (cl > r1) & (cl > band)
-    return pd.DataFrame({"close": cl, "up": up, "buy": buy, "rsi": rsi_v, "r1": r1, "band": band}, index=bars.index)
+    return pd.DataFrame(
+        {"close": cl, "up": up, "buy": buy, "rsi": rsi_v, "r1": r1, "band": band}, index=bars.index
+    )
 
 
 def completed(raw: pd.DataFrame, now: datetime) -> pd.DataFrame:
@@ -170,7 +178,11 @@ def completed(raw: pd.DataFrame, now: datetime) -> pd.DataFrame:
     ts = pd.to_datetime(raw["date"]) if "date" in raw.columns else pd.to_datetime(raw.index)
     ts = pd.DatetimeIndex(ts)
     ts = ts.tz_convert(_IST).tz_localize(None) if ts.tz is not None else ts
-    out = pd.DataFrame(raw[["open", "high", "low", "close"]].to_numpy(dtype=float), index=ts, columns=["open", "high", "low", "close"])
+    out = pd.DataFrame(
+        raw[["open", "high", "low", "close"]].to_numpy(dtype=float),
+        index=ts,
+        columns=["open", "high", "low", "close"],
+    )
     out = out[~out.index.duplicated(keep="last")].sort_index()
     return out[out.index + _BAR <= pd.Timestamp(now.astimezone(_IST).replace(tzinfo=None))]
 
@@ -185,7 +197,7 @@ def pick_call(chain: OptionChain, target: float, max_spread_pct: float) -> Any |
         if (q.ask - q.bid) / q.ask * 100 > max_spread_pct:
             continue
         rows.append(r)
-    return min(rows, key=lambda r: abs(r.call.mid - target)) if rows else None
+    return min(rows, key=lambda r: abs(r.call.mid - target)) if rows else None  # type: ignore[union-attr]
 
 
 def _mine(desk: SellerDesk, underlying: str | None = None) -> list[OpenPosition]:
@@ -196,16 +208,27 @@ def _mine(desk: SellerDesk, underlying: str | None = None) -> list[OpenPosition]
     ]
 
 
-async def _close(desk: SellerDesk, pos: OpenPosition, prices: dict[str, float], now: datetime, why: str) -> None:
+async def _close(
+    desk: SellerDesk, pos: OpenPosition, prices: dict[str, float], now: datetime, why: str
+) -> None:
     for leg in list(pos.protection_legs + pos.income_legs):
-        ok = await desk.close_single_leg(pos, leg, ltp=prices.get(leg.tradingsymbol), now=now, reason=why, trigger=None)
+        ok = await desk.close_single_leg(
+            pos, leg, ltp=prices.get(leg.tradingsymbol), now=now, reason=why, trigger=None
+        )
         if not ok:
-            _LOG.error("%s close_failed id=%s leg=%s (retry next tick)", BUYER_TYPE, pos.position_id, leg.tradingsymbol)
+            _LOG.error(
+                "%s close_failed id=%s leg=%s (retry next tick)",
+                BUYER_TYPE,
+                pos.position_id,
+                leg.tradingsymbol,
+            )
     if not pos.protection_legs and not pos.income_legs and pos.position_id in desk.positions:
         await desk._close_position(pos.position_id, reason=why)
 
 
-def exit_reason(pos: OpenPosition, sig: pd.DataFrame | None, now: datetime, cfg: BuyerCfg | None) -> str | None:
+def exit_reason(
+    pos: OpenPosition, sig: pd.DataFrame | None, now: datetime, cfg: BuyerCfg | None
+) -> str | None:
     """Why ``pos`` must close now, or None. Time and staleness need no candles; the trend exit does."""
     now_ist = now.astimezone(_IST)
     if pos.entered_at.astimezone(_IST).date() < now_ist.date():
@@ -216,7 +239,9 @@ def exit_reason(pos: OpenPosition, sig: pd.DataFrame | None, now: datetime, cfg:
     entry_bar = pos.meta.get("entry_bar")
     if sig is None or sig.empty or not entry_bar:
         return None
-    last_bar = str(pos.meta.get("last_signal_bar") or (f"{cfg.last_signal_bar:%H:%M}" if cfg else "15:05"))
+    last_bar = str(
+        pos.meta.get("last_signal_bar") or (f"{cfg.last_signal_bar:%H:%M}" if cfg else "15:05")
+    )
     later = sig[(sig.index > pd.Timestamp(entry_bar)) & (sig.index.strftime("%H:%M") <= last_bar)]
     flipped = later[~later.up]
     if flipped.empty:
@@ -292,12 +317,21 @@ async def _tick_underlying(
     if now_naive < act_at:
         return
     _last_bar[underlying] = bar
-    if not bool(sig["buy"].iloc[-1]) or bar.time() > min(cfg.last_signal_bar, cfg.last_entry_bar) or bar.date() != today:
+    if (
+        not bool(sig["buy"].iloc[-1])
+        or bar.time() > min(cfg.last_signal_bar, cfg.last_entry_bar)
+        or bar.date() != today
+    ):
         return
     if now_naive > bar + _BAR + _LATE_AFTER:
-        _LOG.warning("%s skipped reason=late underlying=%s bar=%s now=%s", BUYER_TYPE, name, bar, now_naive)
+        _LOG.warning(
+            "%s skipped reason=late underlying=%s bar=%s now=%s", BUYER_TYPE, name, bar, now_naive
+        )
         return
-    if await _enter(shared, desk, cfg, underlying, bar, float(sig["close"].iloc[-1]), now, today) is not None:
+    if (
+        await _enter(shared, desk, cfg, underlying, bar, float(sig["close"].iloc[-1]), now, today)
+        is not None
+    ):
         _entries[(underlying, today)] = _entries.get((underlying, today), 0) + 1
 
 
@@ -326,7 +360,9 @@ async def _enter(
         return None
     mode_paper = desk.strategy_is_paper(name, crm_ctx)
     if not mode_paper:
-        _LOG.error("%s skipped reason=live_route_refused -- this strategy is paper-only by code", tag)
+        _LOG.error(
+            "%s skipped reason=live_route_refused -- this strategy is paper-only by code", tag
+        )
         return None
     route_broker = desk.strategy_broker(name, mode_paper, crm_ctx)
     executor = desk._executor_for(mode_paper, route_broker)
@@ -366,11 +402,18 @@ async def _enter(
     # The broker prices a bought option at its last trade, which can sit a little under the ask: the desk's
     # "margin below max loss = parsing bug" guard must not refuse that, but a far-off number is still refused.
     if margin.total_margin < 0.9 * debit:
-        _LOG.error("%s skipped reason=implausible_margin real=%.0f debit=%.0f", tag, margin.total_margin, debit)
+        _LOG.error(
+            "%s skipped reason=implausible_margin real=%.0f debit=%.0f",
+            tag,
+            margin.total_margin,
+            debit,
+        )
         return None
     max_loss = min(debit, margin.total_margin)
     if max_loss > margin_free:
-        _LOG.warning("%s skipped reason=insufficient_margin need=%.0f have=%.0f", tag, max_loss, margin_free)
+        _LOG.warning(
+            "%s skipped reason=insufficient_margin need=%.0f have=%.0f", tag, max_loss, margin_free
+        )
         return None
     regime = desk._last_regime.get(underlying) or "UNDEFINED"
     crm_signal = build_seller_crm_signal(
@@ -389,7 +432,12 @@ async def _enter(
     decision = crm.evaluate(crm_signal, crm_ctx)
     log_gate_decisions(crm_signal, decision)
     if not decision.approved or decision.final_quantity < cfg.lots:
-        _LOG.info("%s skipped reason=crm gate=%s detail=%s", tag, decision.blocking_gate, decision.blocking_reason)
+        _LOG.info(
+            "%s skipped reason=crm gate=%s detail=%s",
+            tag,
+            decision.blocking_gate,
+            decision.blocking_reason,
+        )
         return None
     _LOG.info(
         "%s candidate lots=%d strike=%g premium=%.2f target=%.2f debit=%.0f expiry=%s",

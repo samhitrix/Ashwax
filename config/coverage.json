@@ -11,6 +11,7 @@
     "_swing_signal_scan_loop": {"check": "live.loop_stale"},
     "_options_structure_exit_loop": {"check": "live.loop_stale", "note": "stall limit is 45 minutes because this loop runs in shadow mode; revisit if it goes live"},
     "_flattrade_stop_watchdog_loop": {"check": "live.loop_stale", "note": "a hang is seen while it is running; an exit, or never starting, is not reported (it is in loop_dead one_shot and loop_stale conditional)"},
+    "_seller_desk_fast_exit_loop": {"check": "live.loop_stale"},
     "_seller_desk_loop": {"check": "live.loop_stale"},
     "_options_intraday_short_premium_loop": {"check": "live.loop_stale"},
     "_options_trend_call_buyer_loop": {"check": "live.loop_stale"},
@@ -64,10 +65,12 @@
     "_backtest_loop": {"not_watched": "does not call tick(), so a hang is not seen; a crash or exit is reported by live.loop_dead only while that check is enabled"},
     "_discovery_loop": {"not_watched": "does not call tick(), so a hang is not seen; a crash or exit is reported by live.loop_dead only while that check is enabled"},
     "_evolution_loop": {"not_watched": "does not call tick(), so a hang is not seen; a crash or exit is reported by live.loop_dead only while that check is enabled"},
+    "trade_review_loop": {"not_watched": "does not call tick(), so a hang is not seen; a crash or exit is reported by live.loop_dead only while that check is enabled"},
     "_options_conviction_calibration_loop": {"not_watched": "does not call tick(), so a hang is not seen; a crash or exit is reported by live.loop_dead only while that check is enabled"}
   },
 
   "route": {
+    "POST /api/positions/kill_switch": {"not_watched": "phase 4: API net probes read routes only; this route writes"},
     "GET /api/agent_status": {"not_watched": "phase 4: API net"},
     "GET /api/alerts": {"not_watched": "phase 4: API net", "note": "serves the watcher's incidents too; the route itself is not probed"},
     "GET /api/attribution": {"not_watched": "phase 4: API net"},
@@ -171,6 +174,7 @@
     "paper_trades": {"check": ["orders.unfilled", "orders.no_stop", "orders.mis_past_flat_by", "orders.duplicate_symbol", "orders.outside_window", "money.closed_missing_pnl", "money.pnl_mismatch", "money.fill_outside_bar", "money.loss_beyond_risk"]},
     "trades": {"check": ["orders.unfilled", "orders.no_stop", "orders.mis_past_flat_by", "orders.duplicate_symbol", "orders.outside_window", "money.closed_missing_pnl", "money.pnl_mismatch", "money.fill_outside_bar", "money.loss_beyond_risk"], "note": "orders.unfilled: a live CNC order has no engine-side expiry, so the watcher can tell you it is unfilled but nothing in the engine cancels it"},
     "options_positions": {"check": "orders.options_past_expiry", "note": "only open positions past expiry are checked; options stops, fills and P&L are not"},
+    "exit_counterfactuals": {"not_watched": "record-only what-if table (src/analytics/exit_counterfactual.py); nothing reads it on a trading path"},
     "reconciliation_log": {"check": "money.recon_stale_or_gaps"},
     "engine_heartbeats": {"check": ["live.engine_heartbeat", "live.loop_dead", "live.loop_stale"], "note": "the watcher's own row is not checked here; the status API reports a dead watcher"},
     "loop_status": {"check": ["live.loop_dead", "live.loop_stale"]},

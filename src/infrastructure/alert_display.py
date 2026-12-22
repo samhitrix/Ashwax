@@ -152,7 +152,30 @@ def _entry_rejected(ev: NotificationEvent) -> dict[str, Any]:
     return make(mode_of(ev.is_paper), ev.segment, title, note)
 
 
+def _trade_review(ev: NotificationEvent) -> dict[str, Any]:
+    modes = ev.get("modes") or {}
+    parts = [
+        f"{tag} today Rs {float(m['day_total']):,.0f}, {ev.get('days')} days Rs {float(m['window_total']):,.0f}"
+        for tag, m in (("Live", modes.get("live")), ("Paper", modes.get("paper")))
+        if m
+    ]
+    details = {}
+    for tag, key in (("Live", "live"), ("Paper", "paper")):
+        top = (modes.get(key) or {}).get("top") or []
+        if top:
+            details[f"{tag} worst"] = f"{top[0][0]} Rs {float(top[0][1]):,.0f}"
+    if ev.get("stuck_intents"):
+        details["Stuck order intents"] = str(ev.get("stuck_intents"))
+    return make(
+        "SYSTEM",
+        title=f"Trade review {ev.get('date')}",
+        reason=" | ".join(parts),
+        details=details or None,
+    )
+
+
 _BY_KIND = {
+    EventKind.TRADE_REVIEW: _trade_review,
     EventKind.LLM_FUNNEL: _funnel,
     EventKind.STRATEGY_ERROR: _strategy_error,
     EventKind.LLM_HEALTH: _llm_health,

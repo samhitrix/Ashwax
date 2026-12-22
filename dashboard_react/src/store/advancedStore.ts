@@ -723,6 +723,8 @@ const generateConfidenceCalibrations = (): ConfidenceCalibration[] => [
 // ============ STORE ============
 
 export interface OpenPositionRow {
+  /** agent_trade_id; empty for a broker position the agent did not open (never closable from the kill switch). */
+  tradeId: string;
   symbol: string;
   direction: 'LONG' | 'SHORT';
   quantity: number;
@@ -1029,6 +1031,7 @@ export const useAdvancedStore = create<AdvancedStore>((set, get) => ({
         .filter((p: any) => Number(p.quantity ?? 0) !== 0 && !isSettledCncSale(p) && !isOptionPosition(p))
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         .map((p: any) => ({
+        tradeId: p.trade_id ?? '',
         symbol: p.tradingsymbol ?? '',
         direction: (Number(p.quantity ?? 0) >= 0 ? 'LONG' : 'SHORT') as 'LONG' | 'SHORT',
         quantity: Math.abs(Number(p.quantity ?? 0)),

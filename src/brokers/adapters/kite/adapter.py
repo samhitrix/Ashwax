@@ -254,6 +254,9 @@ class KiteAdapter(BrokerInterface):
         # max_concurrent_fetches) plus a few LTP/quote/instrument callers.
         self._io_pool = ThreadPoolExecutor(max_workers=12, thread_name_prefix="kite-io")
         self._slow_call_logs = 0
+        # Optional WebSocket quote cache (src/market_data/kite_ticker.py); None = every price is a REST call, as before.
+        self._feed: Any = None
+        self._feed_log_at = 0.0
 
     async def _io(self, fn: Any, *args: Any) -> Any:
         """Run a blocking Kite SDK call on the dedicated pool."""
@@ -285,6 +288,45 @@ class KiteAdapter(BrokerInterface):
         """Update the live KiteConnect client's token in place — lets a
         long-running process pick up a refreshed token without restarting."""
         self._auth.set_access_token(token)
+        if self._feed is not None:
+            self._feed.update_token(token)
+
+    # ── WebSocket quote cache ─────────────────────────────────────────────────
+
+    async def start_feed(self, *, max_symbols: int = 1500, mode: str = "quote") -> None:
+        """Start the WebSocket quote cache (config market_data.kite_ws.enabled). Never raises: on any fault
+        prices keep coming from REST exactly as before."""
+        from src.market_data.kite_ticker import KiteFeed
+
+        try:
+            feed = KiteFeed(
+                self._auth.api_key,
+                self._kite.access_token,
+                self._load_feed_tokens,
+                max_symbols=max_symbols,
+                mode=mode,
+            )
+            await self._io(
+                feed.start
+            )  # loads the instrument dump (blocking REST) off the event loop
+            self._feed = feed
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("kite_ws_start_failed err=%s -- prices stay on REST", exc)
+
+    def feed_healthy(self) -> bool:
+        """True while the WebSocket quote cache is serving (connected, a tick of any subscribed symbol in
+        the last few seconds). Loops use it to poll fast only when a poll costs no REST quota."""
+        feed = self._feed
+        return bool(feed is not None and feed.healthy())
+
+    def _load_feed_tokens(self) -> dict[str, int]:
+        """{"EXCH:TRADINGSYMBOL": instrument_token} for every exchange the engine prices (blocking REST)."""
+        out: dict[str, int] = {}
+        for exchange in ("NSE", "NFO", "BFO", "BSE"):
+            for row in self._kite.instruments(exchange):
+                if row.get("tradingsymbol") and row.get("instrument_token"):
+                    out[f"{exchange}:{row['tradingsymbol']}"] = int(row["instrument_token"])
+        return out
 
     # ── Market Data ────────────────────────────────────────────────────────────
 
@@ -303,18 +345,53 @@ class KiteAdapter(BrokerInterface):
         return await self._ltp(symbols, "quote")
 
     async def _ltp(self, symbols: list[str], category: str) -> dict[str, float]:
-        await self._limiter.acquire(category)
         # Kite's ltp() requires exchange-prefixed identifiers ("NSE:INFY").
         # A bare symbol ("INFY") yields an empty response. Accept either form:
         # prefix bare symbols for the request, then map results back to the
         # exact keys the caller passed so every call site works unchanged.
         query = [s if ":" in s else f"NSE:{s}" for s in symbols]
         orig_by_query = dict(zip(query, symbols, strict=False))
-        # Bounded like get_ohlcv/quote below: this sits on the intraday scan loop's
-        # first stage (_refresh_daily_counters -> daily_risk_counters MTM), so an
-        # unbounded call here silently freezes every intraday strategy.
-        raw: dict[str, Any] = await asyncio.wait_for(self._io(self._kite.ltp, query), timeout=10.0)
-        return {orig_by_query.get(k, k): float(v["last_price"]) for k, v in raw.items()}
+        feed = self._feed
+        served: dict[str, float] = {}
+        if feed is not None:
+            # The WebSocket cache answers what it can (healthy socket, symbol already subscribed); only the rest
+            # goes to REST, so the 1 req/s quote lane is kept for what the feed cannot serve.
+            for q in query:
+                p = feed.price(q)
+                if p is not None:
+                    served[q] = p
+            query_rest = [q for q in query if q not in served]
+        else:
+            query_rest = query
+        raw: dict[str, Any] = {}
+        if query_rest:
+            await self._limiter.acquire(category)
+            # Bounded like get_ohlcv/quote below: this sits on the intraday scan loop's
+            # first stage (_refresh_daily_counters -> daily_risk_counters MTM), so an
+            # unbounded call here silently freezes every intraday strategy.
+            raw = await asyncio.wait_for(self._io(self._kite.ltp, query_rest), timeout=10.0)
+        out = {orig_by_query.get(k, k): float(v["last_price"]) for k, v in raw.items()}
+        out.update({orig_by_query.get(k, k): p for k, p in served.items()})
+        if feed is not None:
+            await self._feed_after_read(feed, query, raw)
+        return out
+
+    async def _feed_after_read(self, feed: Any, query: list[str], raw: dict[str, Any]) -> None:
+        """Seed the cache with what REST just returned, subscribe the symbols, and log the feed's numbers once a minute."""
+        try:
+            for k, v in raw.items():
+                feed.seed(k, float(v["last_price"]))
+            feed.count_rest(len(raw))
+            if raw:
+                await self._io(feed.want, query)  # may load the instrument dump the first time
+            import time as _t
+
+            now = _t.monotonic()
+            if now - self._feed_log_at >= 60.0:
+                self._feed_log_at = now
+                _log.info("kite_ws_stats %s", feed.snapshot())
+        except Exception as exc:  # noqa: BLE001 -- the price read itself already succeeded
+            _log.warning("kite_ws_after_read_failed err=%s", exc)
 
     async def get_quote(self, symbols: list[str]) -> dict[str, Any]:
         """Kite quote() rows (last_price, ohlc with the previous session's close, ...) keyed

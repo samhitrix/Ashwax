@@ -51,6 +51,7 @@ from zoneinfo import ZoneInfo
 
 from asyncpg.exceptions import UniqueViolationError
 
+from src.analytics import exit_counterfactual as _whatif
 from src.infrastructure import alert_display
 from src.notifications import EventKind, notify
 from src.notifications.events import Segment
@@ -112,6 +113,7 @@ from src.options.structure_builder import (
 )
 from src.options.structure_builder import short_delta as target_short_delta
 from src.options.structure_selector import OptionLeg
+from src.options.trend_call_buyer import BUYER_TYPE
 from src.risk.crm import CentralRiskManager, CRMContext, registry_name_of
 from src.risk.gate_log import log_gate_decisions
 
@@ -251,13 +253,17 @@ _SINGLE_SIDED_TYPES = frozenset({"bull_put_spread", "bear_call_spread"})
 # Hosted strategies that hold their own slot: the DB duplicate-reconciler must never
 # delete their rows (a 4th NIFTY row would otherwise be hard-deleted as a "duplicate").
 # The paper trend call buyer (src/options/trend_call_buyer.py) is intraday and holds its own slot too.
-HOSTED_STRATEGY_TYPES: frozenset[str] = frozenset({EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES, BUYER_TYPE})
+HOSTED_STRATEGY_TYPES: frozenset[str] = frozenset(
+    {EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES, BUYER_TYPE}
+)
 # Hypothesis AA (config options_settings.json nifty_weekly_iron_condor): positional weekly iron condor held
 # overnight to the NEXT weekly expiry. Its own slot like the hosted strategies above (outside the desk's
 # shared-risk ceiling), but a CARRY position (NOT in HOSTED_STRATEGY_TYPES), so the gap stress sees it.
 WEEKLY_CONDOR_TYPE = "nifty_weekly_iron_condor"
 # Desk-hosted strategies that carry their OWN paper/live mode (registry execution_mode).
-HOSTED_OWN_MODE_TYPES = frozenset({EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES, WEEKLY_CONDOR_TYPE, BUYER_TYPE})
+HOSTED_OWN_MODE_TYPES = frozenset(
+    {EXPIRY_DAY_TYPE, *SHORT_PREMIUM_TYPES, WEEKLY_CONDOR_TYPE, BUYER_TYPE}
+)
 # Strategies with their own slot: never a desk "duplicate", never counted in the desk's own slots.
 OWN_SLOT_TYPES = frozenset({*HOSTED_STRATEGY_TYPES, WEEKLY_CONDOR_TYPE})
 
@@ -541,7 +547,7 @@ def model_credit_points(
 ) -> float | None:
     """The research model's credit for these strikes (Black-Scholes, India VIX as flat IV,
     time to 15:30 in trading days) -- logged beside the REAL credit so the model's key
-    assumption is checked on every live/paper entry (docs/hypotheses/F_*.md)."""
+    assumption is checked on every live/paper entry (the design notes)."""
     if not vix or vix <= 0:
         return None
     from src.options.greeks import bs_price  # noqa: PLC0415
@@ -1110,6 +1116,10 @@ class SellerDesk:
         self._short_premium_missed_day: date | None = None
         self._short_premium_entered_day: date | None = None
         self._short_premium_bg: set[Any] = set()  # background LLM-shadow tasks (kept referenced)
+        # Exit what-if recorder inputs (src/analytics/exit_counterfactual.py): the prices the last sweep saw
+        # (= the decision price of a sweep exit) and how many sweeps in a row a position's delta was in breach.
+        self._last_marks: dict[str, float] = {}
+        self._breach_streak: dict[str, int] = {}
         # The expiry-day strangle runs on the same engine under its own name: its own throttle/once-a-day state.
         self._short_premium2_attempts: dict[date, int] = {}
         self._short_premium2_missed_day: date | None = None
@@ -2699,7 +2709,7 @@ class SellerDesk:
         crm_ctx: CRMContext | None,
     ) -> OpenPosition | None:
         """Hypothesis F2 -- NIFTY expiry-day ATM iron butterfly (config options_expiry_day,
-        docs/hypotheses/F_nifty_expiry_day_condor.md). Only on the expiry day itself, inside
+        the design notes). Only on the expiry day itself, inside
         the entry window, once per expiry (DB-checked). Paper/live follows the strategy's own
         registry execution_mode. Shares the desk's controls (entry blocks, event blackout,
         caps, risk budget + margin sizing, G9 under its own name, CRM G0-G10, shared
@@ -3355,6 +3365,7 @@ class SellerDesk:
         gap, not a silent no-op presented as complete.
         """
         chains = chains or {}
+        self._last_marks = dict(current_prices)
         # Operator-requested closes first (config `operator_actions.close_position_ids`, read
         # fresh each sweep). Audited, one-shot per id: once closed it is no longer in
         # self.positions, so a leftover id in the file is inert.
@@ -3393,7 +3404,8 @@ class SellerDesk:
                         )
             if (
                 pos.strategy_type in SHORT_PREMIUM_TYPES
-                or pos.strategy_type == BUYER_TYPE  # own 10 s loop: Supertrend flip + time exit, nothing else
+                or pos.strategy_type
+                == BUYER_TYPE  # own 10 s loop: Supertrend flip + time exit, nothing else
                 or is_strangle_position(pos, EXPIRY_DAY_TYPE)
             ):
                 # Per-leg SL + time exit live in src/options/short_premium.py (own 10s loop; this
@@ -3468,6 +3480,10 @@ class SellerDesk:
                 if pos.direction == "credit"
                 else ManagementAction("NONE", "delta breach not applicable to debit")
             )
+            if breach.action == "ADJUST":
+                self._breach_streak[position_id] = self._breach_streak.get(position_id, 0) + 1
+            else:
+                self._breach_streak.pop(position_id, None)
             if breach.action == "ADJUST" and not pos.was_breached:
                 pos.was_breached = True
                 if self._repo is not None:
@@ -3532,6 +3548,75 @@ class SellerDesk:
                 await self._attempt_adjustment(
                     position_id, pos, breach, leg_chain, today, unrealized
                 )
+
+    def open_leg_symbols(self) -> list[str]:
+        """Every leg symbol of every open desk position (what the fast exit loop prices)."""
+        return [
+            leg.tradingsymbol
+            for pos in self.positions.values()
+            for leg in pos.protection_legs + pos.income_legs
+        ]
+
+    async def sweep_fast_exits(
+        self, *, today: date, current_prices: dict[str, float]
+    ) -> list[str]:
+        """Price-only exits (profit target, stop loss, breakeven lock, DTE) for the multi-day desk
+        positions, meant to run every few seconds on websocket prices.
+
+        ``sweep_position_manager`` (5 minutes) evaluates the same rules but also needs the option chain
+        for delta-breach/rolls, so a target touched between two sweeps used to be missed. This runs ONLY
+        the price rules, with the same inputs and the same ``evaluate_position`` call, so it never
+        decides differently from the slow sweep, only sooner. Delta breach, rolls, expiry-day, weekly
+        condor and the short-premium/buyer types stay with their own loops. A position with any
+        unpriced leg is skipped (a blind mark never decides). Returns the ids it closed.
+        """
+        closed: list[str] = []
+        for position_id, pos in list(self.positions.items()):
+            if (
+                pos.strategy_type in SHORT_PREMIUM_TYPES
+                or pos.strategy_type == BUYER_TYPE
+                or is_strangle_position(pos, EXPIRY_DAY_TYPE)
+                or pos.strategy_type in (EXPIRY_DAY_TYPE, WEEKLY_CONDOR_TYPE)
+            ):
+                continue
+            if any(
+                leg.tradingsymbol not in current_prices
+                for leg in pos.protection_legs + pos.income_legs
+            ):
+                continue
+            unrealized = self._unrealized_pnl(pos, current_prices)
+            if pos.peak_unrealized_pnl is None or unrealized > pos.peak_unrealized_pnl:
+                pos.peak_unrealized_pnl = unrealized
+                if unrealized > 0.0 and self._repo is not None:
+                    try:
+                        await self._repo.update_peak_unrealized(position_id, unrealized)
+                    except Exception as exc:  # noqa: BLE001 — best-effort, in-memory value still holds
+                        _LOG.warning(
+                            "seller_desk_peak_persist_failed id=%s err=%s", position_id, exc
+                        )
+            actions = pm_evaluate_position(
+                direction=pos.direction,
+                short_strike_delta=None,
+                unrealized_pnl=unrealized,
+                max_potential=abs(pos.entry_premium),
+                premium=abs(pos.entry_premium),
+                dte=compute_dte(pos.expiry, today),
+                entry_iv=0.0,
+                current_iv=0.0,
+                blackout_active=False,
+                peak_unrealized_pnl=pos.peak_unrealized_pnl,
+            )
+            close_reasons = [a.reason for a in actions if a.action == "CLOSE"]
+            if not close_reasons:
+                continue
+            reason = ", ".join(close_reasons)
+            _LOG.warning(
+                "seller_desk_fast_exit id=%s unrealized=%.0f reason=%s", position_id, unrealized, reason
+            )
+            await self._close_isolated(position_id, reason=reason)
+            if position_id not in self.positions:
+                closed.append(position_id)
+        return closed
 
     async def _manage_expiry_day(
         self,
@@ -3757,7 +3842,8 @@ class SellerDesk:
         bull_put_spread logged the breach every cycle but never acted)."""
         if len(pos.income_legs) < 2:
             await self._close_isolated(
-                position_id, reason=f"DELTA_BREACH_NO_UNTESTED_SIDE {breach.reason}"
+                position_id,
+                reason=f"DELTA_BREACH_CLOSE single-sided spread, nothing to roll: {breach.reason}",
             )
             return
         untested_leg = next(
@@ -4556,6 +4642,59 @@ class SellerDesk:
         )
         return True
 
+    def _register_whatif(
+        self,
+        pos: OpenPosition,
+        closed: list[tuple[OptionLeg, float, float | None]],
+        reason: str,
+    ) -> None:
+        """Hand the legs this exit just closed to the what-if recorder (record only; never raises).
+        ``closed`` = (leg, fill price, price the decision saw or None)."""
+        try:
+            now = datetime.now(_IST)
+            legs = []
+            for leg, px, decision_px in closed:
+                row: dict[str, Any] = {
+                    "symbol": leg.tradingsymbol,
+                    "side": leg.direction,
+                    "qty": leg.quantity,
+                    "entry_px": leg.premium,
+                    "exit_px": px,
+                }
+                if decision_px is not None:
+                    row["decision_px"] = round(decision_px, 4)
+                legs.append(row)
+            intraday = pos.strategy_type in SHORT_PREMIUM_TYPES or is_strangle_position(
+                pos, EXPIRY_DAY_TYPE
+            )
+            _whatif.register(
+                _whatif.ExitEvent(
+                    event_id=_whatif.make_event_id(pos.position_id, legs, now),
+                    kind="OPTIONS",
+                    position_id=pos.position_id,
+                    strategy=pos.strategy_type,
+                    is_paper=self._pos_is_paper(pos),
+                    reason=reason,
+                    exited_at=now,
+                    horizon_end=_whatif.horizon_end_for(
+                        "OPTIONS", intraday=intraday, exited_at=now, expiry=pos.expiry
+                    ),
+                    legs=legs,
+                    context={
+                        "underlying": pos.underlying,
+                        "expiry": pos.expiry.isoformat(),
+                        "entered_at": pos.entered_at.isoformat(),
+                        "minutes_since_market_open": now.hour * 60 + now.minute - 555,
+                        "breach_streak": self._breach_streak.get(pos.position_id, 0),
+                        "income_leg_deltas": {
+                            lg.tradingsymbol: round(lg.delta, 3) for lg in pos.income_legs
+                        },
+                    },
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 -- the recorder must never touch a trade
+            _LOG.warning("exit_whatif_register_failed id=%s err=%s", pos.position_id, exc)
+
     async def _record_leg_exit(
         self,
         pos: OpenPosition,
@@ -4598,6 +4737,17 @@ class SellerDesk:
             rec["qty_from_broker"] = True
         (pos.income_legs if leg in pos.income_legs else pos.protection_legs).remove(leg)
         pos.closed_legs.append(rec)
+        self._register_whatif(
+            pos,
+            [
+                (
+                    leg,
+                    exit_premium,
+                    exit_premium - paper_slippage if paper_slippage is not None else None,
+                )
+            ],
+            reason,
+        )
         slip = (exit_premium - trigger) if trigger is not None else None
         if slip is not None and trigger:
             # One line per stop exit for the slippage scorecard (scripts/reports/stop_slippage_scorecard.py).
@@ -5286,6 +5436,16 @@ class SellerDesk:
             reason,
             f"{realized_pnl:.0f}" if pnl_complete else "incomplete",
         )
+        self._register_whatif(
+            pos,
+            [
+                (lg, exit_prices[lg.tradingsymbol], self._last_marks.get(lg.tradingsymbol))
+                for lg in pos.income_legs + pos.protection_legs
+                if lg.tradingsymbol in exit_prices
+            ],
+            reason,
+        )
+        self._breach_streak.pop(position_id, None)
         await self._run_autopsy(pos, realized_pnl if pnl_complete else None)
         try:
             # Multi-leg structure -- no single entry/exit price to show (unlike

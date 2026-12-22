@@ -50,6 +50,9 @@ class EventKind(StrEnum):
     # Once per trading day after close: the SMA445 band paper forward-test book
     # (the design notes, src/reporting/sma445_band_daily.py).
     SMA445_BAND_DAILY = "SMA445_BAND_DAILY"
+    # Once per trading day after the close: what the book lost to slippage and charges
+    # (src/reporting/trade_review.py, the design notes).
+    TRADE_REVIEW = "TRADE_REVIEW"
 
 
 class Segment(StrEnum):
@@ -99,6 +102,7 @@ _PRIORITY: dict[EventKind, Priority] = {
     EventKind.HOLIDAY_LIST_UPDATED: Priority.NORMAL,
     EventKind.BROKER_LOGIN: Priority.CRITICAL,
     EventKind.SMA445_BAND_DAILY: Priority.NORMAL,
+    EventKind.TRADE_REVIEW: Priority.NORMAL,
 }
 
 # config/notifications.json "events" keys, per kind.
@@ -118,6 +122,7 @@ _CONFIG_KEY: dict[EventKind, str] = {
     EventKind.HOLIDAY_LIST_MISSING: "holiday_list_missing",
     EventKind.HOLIDAY_LIST_UPDATED: "holiday_list_updated",
     EventKind.SMA445_BAND_DAILY: "sma445_band_daily",
+    EventKind.TRADE_REVIEW: "trade_review",
     EventKind.BROKER_LOGIN: "broker_login",
 }
 
