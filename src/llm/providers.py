@@ -168,18 +168,44 @@ def _alert_llm(message: str, *, source: str, purpose: str | None, tier: str = "C
     )
 
 
+_ENV_FILE = Path(__file__).parent.parent.parent / ".env"
+
+
+def _env_key(name: str) -> str:
+    """Value of an API-key variable, falling back to the project .env when the process has none.
+
+    python-dotenv never overrides a variable that already exists, even an empty one, so a blank
+    ``GEMINI_API_KEY=`` inherited from the launcher would hide the real value added to .env later
+    (the dashboard then says NO_KEY with a working key on disk). An empty or missing variable is
+    therefore re-read from .env and, when found, put in the environment so every later reader
+    sees it. A non-empty process value always wins. Never raises.
+    """
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    try:
+        from dotenv import dotenv_values
+
+        value = str(dotenv_values(_ENV_FILE).get(name) or "").strip()
+    except Exception:  # noqa: BLE001 - unreadable .env: behave as "no key", never crash a probe
+        return ""
+    if value:
+        os.environ[name] = value
+    return value
+
+
 def _provider_available(provider: LLMProvider) -> bool:
     """Cloud providers need an API key; Ollama is local and always attemptable."""
     if provider == LLMProvider.GEMINI:
-        return bool(os.environ.get("GEMINI_API_KEY"))
+        return bool(_env_key("GEMINI_API_KEY"))
     if provider == LLMProvider.GROQ:
-        return bool(os.environ.get("GROQ_API_KEY"))
+        return bool(_env_key("GROQ_API_KEY"))
     if provider == LLMProvider.ANTHROPIC:
-        return bool(os.environ.get("ANTHROPIC_API_KEY"))
+        return bool(_env_key("ANTHROPIC_API_KEY"))
     if provider in _OPENAI_COMPAT:
         cfg = _llm_cfg().get("openai_compat", {}).get(provider.value, {})
         needed = [cfg.get("key_env"), cfg.get("account_env")]
-        return bool(cfg.get("key_env")) and all(os.environ.get(k) for k in needed if k)
+        return bool(cfg.get("key_env")) and all(_env_key(k) for k in needed if k)
     return provider == LLMProvider.OLLAMA
 
 
@@ -966,8 +992,11 @@ class LLMClient:
         # exceeded" into a silent 25s+ stall and a misleading TIMEOUT.
         _cap = float(_llm_cfg().get("gemini", {}).get("model_timeout_seconds", 12))
         client = _genai.Client(
-            api_key=os.environ.get("GEMINI_API_KEY", ""),
+            api_key=_env_key("GEMINI_API_KEY"),
             http_options=_genai.types.HttpOptions(
+                # Preview models (gemini-3-flash-preview) exist only on v1beta. An older SDK
+                # defaults to v1 and answers 404 NOT_FOUND for them, so pin it.
+                api_version="v1beta",
                 timeout=int(_cap * 1000) if _cap else None,
                 retry_options=_genai.types.HttpRetryOptions(attempts=1),
             ),

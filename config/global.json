@@ -209,8 +209,8 @@
     },
     "trade_gate_timeout_seconds": 3,
     "health_probe": {
-      "startup_min_interval_minutes": 0,
-      "_note": "LLM provider availability probe (pings every configured provider/model). Scheduled: morning + evening slots (market_hours.json schedules.llm_health_morning / _evening). Boot probe: runs on EVERY start (0 = never skipped), so a key added before a restart is checked at once. A value above 0 skips it when a probe completed that many minutes ago. The launcher's hang-restart limit (3 per hour) is what prevents a restart storm. There is no periodic 5-minute probe."
+      "startup_min_interval_minutes": 240,
+      "_note": "LLM provider availability probe (pings every configured provider/model). Scheduled: morning + evening slots (market_hours.json schedules.llm_health_morning / _evening). Boot probe: runs at start when the last result is missing, was not fully healthy, or the set of providers with a key changed (so a restart after adding a key is checked at once); otherwise skipped if a probe finished within this many minutes, because every probe spends free-tier quota (gemini leads swing/intraday G9). There is no periodic 5-minute probe."
     },
     "usage_guard": {
       "alert_purposes": [

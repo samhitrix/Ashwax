@@ -149,6 +149,7 @@ def test_scheduled_probes_skipped_on_non_trading_day(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(mh, "is_trading_day", lambda d: False)
     monkeypatch.setattr(mh, "load_health", lambda: {"checked_at": None, "slot_runs": {}})
     monkeypatch.setattr("src.llm.call_caps.startup_probe_due", lambda *a: False)
+    monkeypatch.setattr(mh, "probe_needed_at_start", lambda prev: False)  # recent AND healthy
     monkeypatch.setattr(sessions, "schedule_time", lambda n: time(0, 0))  # every slot is due
 
     async def _go() -> None:
@@ -414,15 +415,55 @@ async def test_write_token_usage_snapshot_never_raises_on_write_failure(
     await mh.write_token_usage_snapshot()  # must not raise
 
 
-def test_shipped_config_probes_providers_on_every_start() -> None:
-    """A key added before a restart must be checked at that restart, not hours later: the shipped
-    minimum interval is 0, so a probe that finished a minute ago never skips the boot probe."""
-    from datetime import UTC, datetime, timedelta
+def test_boot_probe_runs_when_last_result_is_unhealthy_or_keys_changed(monkeypatch) -> None:
+    """A red/amber card must be re-checked at the restart meant to fix it, and a key added since
+    the last probe must be checked at once. A fully healthy result with the same keys is left
+    alone so restarts do not spend free-tier quota."""
+    from src.llm import model_health as mh
 
-    from src.llm import providers as P
-    from src.llm.call_caps import startup_probe_due
+    monkeypatch.setattr(mh, "_configured_provider_names", lambda: ["gemini", "groq"])
+    monkeypatch.setattr(mh.P, "_provider_available", lambda prov: prov.value in {"gemini", "groq"})
+    ok = {
+        "overall": "OK",
+        "providers": [{"provider": "gemini", "status": "OK"}, {"provider": "groq", "status": "OK"}],
+    }
+    assert mh.probe_needed_at_start({}) is True
+    assert mh.probe_needed_at_start({**ok, "overall": "FAIL"}) is True
+    assert mh.probe_needed_at_start({**ok, "overall": "DEGRADED"}) is True
+    assert mh.probe_needed_at_start(ok) is False
+    only_gemini = {
+        "overall": "OK",
+        "providers": [
+            {"provider": "gemini", "status": "OK"},
+            {"provider": "groq", "status": "NO_KEY"},
+        ],
+    }
+    assert mh.probe_needed_at_start(only_gemini) is True  # a groq key appeared
 
-    minutes = float(P._llm_cfg()["health_probe"]["startup_min_interval_minutes"])
-    now = datetime.now(UTC)
-    assert minutes == 0.0
-    assert startup_probe_due((now - timedelta(minutes=1)).isoformat(), now, minutes)
+
+class _ChainClient:
+    """Minimal stand-in for an LLMClient whose primary is groq and whose call raises ``exc``."""
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+        self._purpose = "x"
+        self._provider = P.LLMProvider.GROQ
+        self.last_provider = None
+
+    async def complete(self, *a, **kw):
+        raise self._exc
+
+
+async def test_chain_throttled_by_a_rate_limit_is_quota_not_fail() -> None:
+    from src.llm.model_health import check_chain
+
+    exc = RuntimeError("groq_no_choices: Rate limit reached for model x on requests per minute (RPM)")
+    row = await check_chain("background", lambda: _ChainClient(exc))
+    assert row["status"] == "QUOTA" and "Rate limit" in row["error"]
+
+
+async def test_chain_with_a_real_error_is_still_fail() -> None:
+    from src.llm.model_health import check_chain
+
+    row = await check_chain("background", lambda: _ChainClient(RuntimeError("boom")))
+    assert row["status"] == "FAIL"

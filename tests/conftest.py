@@ -43,6 +43,16 @@ def _reset_api_broker_cache():
 
 
 @pytest.fixture(autouse=True)
+def _llm_keys_ignore_the_real_env_file(monkeypatch, tmp_path):
+    """providers._env_key falls back to the project .env when a key variable is empty. A test that
+    removes a key from the environment means "no key", so it must not find the developer's real
+    .env; point the fallback at a file that does not exist."""
+    from src.llm import providers
+
+    monkeypatch.setattr(providers, "_ENV_FILE", tmp_path / "__no_such_env__")
+
+
+@pytest.fixture(autouse=True)
 def _qty_floor_off_by_default(monkeypatch):
     """min_qty_floor reads the operator's real config/capital.json, where it may be
     switched on. Keep it off in tests so sizing tests don't depend on that live

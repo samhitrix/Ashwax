@@ -233,11 +233,28 @@ Put the keys in the project `.env`. A variable set only with `setx` for your own
 service running as LocalSystem.
 
 **Restart after adding a key.** `.env` is read once, when AshwaX starts, so a key added while it is running
-is not seen until you restart (the service: `nssm restart AshwaX`). The dashboard's **LLM Models** card then
-re-checks every provider at **each start** (and again at 08:10 and 16:30), so after a restart it should turn
-from `NO_KEY` to `OK` within a minute or two. The card shows the *last check*, with its time; if that time is
+is not seen until you restart (the service: `nssm restart AshwaX`). The dashboard's **LLM Models** card
+re-checks every provider at a start whenever the last check was not fully healthy or you added or removed a
+key (and always at 08:10 and 16:30), so after you add a key and restart it should turn from `NO_KEY` to `OK`
+within a minute or two. A healthy setup is deliberately not re-probed on every restart: each probe spends
+free-tier quota, and Gemini is the first reviewer for swing and intraday trades. The card shows the *last check*, with its time; if that time is
 older than your restart, the restart did not happen. A provider line must be a real assignment: a leading `#`
 comments it out (for example `# GROQ_API_KEY=` is ignored until you remove the `#`).
+
+**See exactly what AshwaX sees** (it never prints a key, only "set (39 chars)", "empty", "commented out" or
+"missing", and warns about a `.env.txt` that Notepad may have created):
+
+```bash
+python -m src.llm.key_check
+```
+
+**Free-tier limits.** Groq's free tier allows about 10 requests a minute and Gemini's free tier a small
+number a day, so a probe can read `QUOTA`: the key works, the provider is throttled right now. That shows
+amber (degraded), not red, and clears on its own. News classification runs all day on the *background*
+chain, which tries Cloudflare first and then Groq; with no Cloudflare key it uses Groq alone and competes
+with the trade gates for the same 10 a minute. Add the free Cloudflare Workers AI keys
+(`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) so news goes there. Anthropic is optional and paid; its
+`NO_KEY` rows are expected if you do not use it.
 
 ## 8. Telegram alerts (optional)
 
@@ -467,7 +484,9 @@ Then open <http://localhost:5173> and check:
 | `ConnectionResetError 10054` or `getaddrinfo failed` right after a gap in the log | Same cause: the network stack resets when Windows wakes. Section 11.4. |
 | Seller desk, expiry day, condor, breakout and LLM agents never trade; log says `g9_no_verdict`, `no_llm_provider` or `NO_KEY` | No LLM provider is configured. Add a key to `.env` (section 7) and restart. The strategies that do not need a key keep trading. |
 | `git pull`: "Your local changes would be overwritten" | You edited a tracked `config/*.json` file. Stash it, pull, pop it; `.env` is never involved. See section 15. |
-| LLM Models card still says `NO_KEY` after you added a key | Restart AshwaX (keys are read at start), make sure the line in `.env` has no leading `#`, and check the card's "Last check" time is after the restart. Section 7. |
+| LLM Models card still says `NO_KEY` after you added a key | Run `python -m src.llm.key_check`. Then restart AshwaX (keys are read at start), make sure the line in `.env` has no leading `#` and the file is really named `.env` (not `.env.txt`), and check the card's "Last check" time is after the restart. Section 7. |
+| LLM Models card: `QUOTA` (rate limit reached) | Not a broken key: the free tier's per-minute cap is used up. It clears by itself. Add the free Cloudflare keys so news stops sharing Groq's quota (section 7). |
+| LLM Models card: gemini `404 NOT_FOUND ... API version v1` | An older version that did not pin Gemini's `v1beta` API. `git pull --ff-only` and restart (section 15). |
 | Kite `TokenException` | The daily session expired. Restart the launcher (it refreshes the token) or rerun `python -m src.brokers.kite_auth`. |
 | `'vite' is not recognized` in the log, then `core_process_down_stopping` and everything stops | The dashboard's Node packages are not installed, so the dashboard process exits and the launcher stops the whole stack. Run `cd dashboard_react` then `npm install` (Node 20.19+ or 22+, see §1 and §9), then start `launcher.py` again. |
 | Dashboard blank | Run `npm install` in `dashboard_react/` and use Node 20.19+ or 22+. |

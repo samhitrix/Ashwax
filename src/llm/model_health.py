@@ -195,6 +195,10 @@ async def check_chain(
     except Exception as exc:  # noqa: BLE001
         row["latency_ms"] = int((time.perf_counter() - t0) * 1000)
         row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+        # Rate-limited right now (a free tier's per-minute cap, often used up by the news
+        # classifier) is a throttled chain, not a broken one: amber, not a red FAIL + alert.
+        if _classify(exc) == "QUOTA":
+            row["status"] = "QUOTA"
     return row
 
 
@@ -221,6 +225,30 @@ def _write(result: dict[str, Any], previous: dict[str, Any]) -> None:
     tmp = _HEALTH_PATH.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=2), encoding="utf-8")
     tmp.replace(_HEALTH_PATH)
+
+
+def probe_needed_at_start(previous: dict[str, Any]) -> bool:
+    """Probe at boot when the last result cannot be trusted any more, whatever its age.
+
+    True when there is no last result, it was not fully healthy (a red or amber card must be
+    re-checked at the restart that was meant to fix it), or the set of providers with a key
+    changed since (a key added or removed). A fully healthy result with the same keys is left
+    alone: every probe spends free-tier quota (gemini is the FIRST reviewer on swing/intraday G9
+    and its free tier is tiny), and an owner may restart many times in a day.
+    """
+    if previous.get("overall") != OK:
+        return True
+    had = {
+        str(r.get("provider")) for r in previous.get("providers", []) if r.get("status") != "NO_KEY"
+    }
+    now: set[str] = set()
+    for n in _configured_provider_names():
+        try:
+            if P._provider_available(P.LLMProvider(n)):
+                now.add(n)
+        except ValueError:
+            continue
+    return now != had
 
 
 async def run_health_check(trigger: str) -> dict[str, Any]:
@@ -371,7 +399,10 @@ async def llm_health_loop(stop: asyncio.Event) -> None:
     _min_interval = float(
         P._llm_cfg().get("health_probe", {}).get("startup_min_interval_minutes", 240)
     )
-    if startup_probe_due(load_health().get("checked_at"), datetime.now(_IST), _min_interval):
+    _prev = load_health()
+    if startup_probe_due(_prev.get("checked_at"), datetime.now(_IST), _min_interval) or (
+        probe_needed_at_start(_prev)
+    ):
         try:
             await run_health_check("startup")
         except Exception as exc:  # noqa: BLE001
